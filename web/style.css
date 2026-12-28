@@ -69,6 +69,8 @@ code { background: var(--bg-weaker); padding: 1px 5px; color: var(--text-strong)
 button, input, select, textarea { font: inherit; color: var(--text-strong); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 0; }
 input, select { height: 36px; padding: 0 10px; width: 100%; }
 textarea { width: 100%; padding: 12px; resize: vertical; line-height: 1.6; display: block; }
+/* Ao digitar, só a própria borda clareia; o contorno azul fica para botões e links no teclado. */
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: none; border-color: var(--text-weak); }
 ::placeholder { color: var(--text-weak); opacity: 1; }
 button { height: 36px; padding: 0 14px; cursor: pointer; white-space: nowrap; }
 button:hover { background: var(--bg-weaker); }
