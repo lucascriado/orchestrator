@@ -85,6 +85,14 @@ label > input, label > select, label > textarea { margin-top: 4px; font-size: 14
 .composer { position: relative; }
 .composer .row { margin-top: 8px; }
 .composer select { width: auto; max-width: 100%; }
+textarea.drop { outline: 2px dashed var(--link); outline-offset: 2px; }
+.strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.reply .strip { margin: 0 0 8px; }
+figure { position: relative; margin: 0; border: 1px solid var(--border-strong); background: var(--bg-weak); }
+figure img { display: block; height: 64px; min-width: 64px; max-width: 160px; object-fit: contain; }
+figure.sending img { opacity: .4; }
+figcaption { font-size: 12px; text-align: center; color: var(--text-weak); border-top: 1px solid var(--border); }
+figure .x { position: absolute; top: 0; right: 0; width: 24px; height: 24px; padding: 0; border-width: 0 0 1px 1px; line-height: 1; }
 .suggest { position: absolute; z-index: 5; left: 12px; background: var(--bg); border: 1px solid var(--border-strong); min-width: 280px; }
 .suggest button { display: flex; justify-content: space-between; gap: 24px; width: 100%; border: 0; }
 .suggest button.on { background: var(--bg-weaker); }
@@ -135,7 +143,7 @@ details[open] > summary::before { content: "-"; }
 .reply { border-top: 1px solid var(--border); padding: 12px 24px; flex-shrink: 0; }
 .reply textarea { resize: none; height: 46px; padding: 10px 12px; }
 .reply .row { flex-wrap: nowrap; margin: 0; align-items: stretch; }
-.reply button { height: 46px; }
+.reply .row button { height: 46px; }
 .reply .suggest { bottom: 100%; }
 .login { height: 380px; display: flex; margin-top: 12px; }
 

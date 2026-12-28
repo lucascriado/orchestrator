@@ -1,5 +1,6 @@
 mod accounts;
 mod api;
+mod attachments;
 mod engine;
 mod flow;
 mod model;

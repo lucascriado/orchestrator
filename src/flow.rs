@@ -321,6 +321,24 @@ fn handles(agents: &[Agent], role: Role, except: &str) -> String {
     v.join("; ")
 }
 
+/// Diz ao agente onde estão as imagens que o texto cita.
+pub fn images_note(provider: Provider, images: &[(String, std::path::PathBuf)]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let list: Vec<_> = images.iter().map(|(t, p)| format!("- <@{t}>: {}", p.display())).collect();
+    let how = match provider {
+        Provider::Claude => "Abra com a ferramenta Read antes de começar",
+        Provider::Opencode => "Já vão anexadas nesta mensagem, nesta ordem",
+    };
+    format!(
+        "\n\nImagens citadas no texto. {how}:\n{}\n\
+         Se você não consegue ver imagens, siga pelo texto e não trate isso como problema da tarefa; \
+         ao delegar, repasse os <@anexo> citados, porque os outros agentes podem conseguir.\n",
+        list.join("\n")
+    )
+}
+
 pub struct PromptCtx<'a> {
     pub agent: &'a Agent,
     pub agents: &'a [Agent],

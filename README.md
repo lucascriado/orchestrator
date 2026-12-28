@@ -54,6 +54,8 @@ Dá para mudar tudo em **Agentes**. No Go, os modelos DeepSeek só funcionam dep
 - `@gestor …`: o gestor distribui a tarefa. Se revisor e executor travarem, ele decide, uma vez por rodada.
 - `@planejador …`: planeja e segue para a execução.
 - Sem `@`, o executor é escolhido pelas palavras-chave de cada agente.
+- Solte, cole ou escolha imagens (PNG, JPG, GIF ou WebP, até 10 MB). Elas entram no texto como `<@anexo1>`, `<@anexo2>`.
+  Só ajudam os agentes cujo modelo enxerga imagens; os outros seguem pelo texto.
 - Um agente chama outro terminando a resposta com uma linha que começa com `@agente:`.
 - Com a tarefa parada, responda no campo de baixo para continuar na mesma sessão.
 

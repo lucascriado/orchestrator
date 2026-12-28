@@ -1,12 +1,14 @@
 //! HTTP e WebSocket para a interface.
 use crate::accounts::{self, Input};
+use crate::attachments::{self, NewAttachment};
 use crate::engine::Engine;
 use crate::flow::valid_handle;
 use crate::model::*;
 use crate::projects;
 use crate::snapshot;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -58,6 +60,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/tasks/{id}/log/{agent}", get(log))
         .route("/api/tasks/{id}/diff", get(diff))
+        .route("/api/tasks/{id}/attachments/{token}", get(attachment))
+        .route("/api/uploads", post(upload).layer(DefaultBodyLimit::max(attachments::MAX_BYTES)))
         .route("/api/agents", put(put_agents))
         .route("/api/settings", put(put_settings))
         .route("/api/accounts", get(get_accounts))
@@ -91,7 +95,7 @@ async fn local_only(req: Request, next: Next) -> Response {
     }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
-    let csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'";
+    let csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'";
     h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(csp));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
     h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
@@ -229,10 +233,12 @@ struct NewTask {
     text: String,
     project_id: String,
     mode: Mode,
+    #[serde(default)]
+    attachments: Vec<NewAttachment>,
 }
 
 async fn create_task(State(e): App, Json(b): Json<NewTask>) -> Res<Json<Task>> {
-    Ok(Json(e.create(&b.text, &b.project_id, b.mode)?))
+    Ok(Json(e.create(&b.text, &b.project_id, b.mode, &b.attachments)?))
 }
 
 async fn delete_task(State(e): App, Path(id): Path<String>) -> Res<StatusCode> {
@@ -249,10 +255,24 @@ async fn delete_task(State(e): App, Path(id): Path<String>) -> Res<StatusCode> {
 #[derive(Deserialize)]
 struct Text {
     text: String,
+    #[serde(default)]
+    attachments: Vec<NewAttachment>,
+}
+
+async fn upload(State(e): App, body: Bytes) -> Res<Json<serde_json::Value>> {
+    let id = attachments::upload(&e.store.uploads(), &e.store.new_id("u"), &body)?;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn attachment(State(e): App, Path((id, token)): Path<(String, String)>) -> Res<Response> {
+    let t = e.store.task(&id).ok_or("tarefa não encontrada")?;
+    let a = t.attachments.iter().find(|a| a.token == token).ok_or("anexo não encontrado")?;
+    let bytes = std::fs::read(e.store.attachments_dir(&id).join(&a.file)).map_err(|_| "o arquivo do anexo sumiu")?;
+    Ok(([(header::CONTENT_TYPE, attachments::mime(&a.file))], bytes).into_response())
 }
 
 async fn message(State(e): App, Path(id): Path<String>, Json(b): Json<Text>) -> Res<StatusCode> {
-    e.message(&id, &b.text)?;
+    e.message(&id, &b.text, &b.attachments)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -290,6 +310,9 @@ async fn put_agents(State(e): App, Json(mut agents): Json<Vec<Agent>>) -> Res<St
     for (i, a) in agents.iter_mut().enumerate() {
         a.id = a.id.trim().trim_start_matches('@').to_lowercase();
         a.model = a.model.trim().to_string();
+        if attachments::is_token(&a.id) {
+            return Err(format!("{} é reservado para imagens", a.id).into());
+        }
         if !valid_handle(&a.id) || a.id == "você" || a.id == "fluxo" {
             return Err(format!("nome inválido no agente {}: use letras, números, - e _", i + 1).into());
         }

@@ -162,6 +162,13 @@ pub struct Flow {
     pub arbitrated: bool,
 }
 
+/// Uma imagem da tarefa, citada no texto como `<@token>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub token: String,
+    pub file: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -182,6 +189,8 @@ pub struct Task {
     #[serde(default)]
     pub sessions: BTreeMap<String, String>,
     pub flow: Flow,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 pub fn now() -> u64 {
