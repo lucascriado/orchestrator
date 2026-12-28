@@ -41,6 +41,7 @@ impl Engine {
             text: text.into(),
             project_id: project_id.into(),
             mode,
+            branch: String::new(),
             status: Status::Queued,
             reason: String::new(),
             created: now(),
@@ -108,6 +109,12 @@ impl Engine {
         Ok(())
     }
 
+    /// A trava do repositório que contém esta pasta.
+    pub async fn lock_for(&self, dir: &std::path::Path) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let root = snapshot::root(dir).await?;
+        Ok(self.locks.lock().unwrap().entry(root).or_default().clone())
+    }
+
     pub fn cancel(&self, id: &str) {
         if let Some(c) = self.running.lock().unwrap().get(id) {
             c.cancel();
@@ -142,13 +149,16 @@ impl Engine {
             .store
             .read(|db| db.projects.iter().find(|p| p.id == task.project_id).map(|p| PathBuf::from(&p.path)))
             .context("o projeto desta tarefa foi removido")?;
-        let root = snapshot::root(&dir).await?;
-        let lock = self.locks.lock().unwrap().entry(root).or_default().clone();
+        let lock = self.lock_for(&dir).await?;
         let _guard = tokio::select! {
             g = lock.lock() => g,
             _ = cancel.cancelled() => return Ok(End(Status::Cancelled, String::new())),
         };
-        self.store.update(id, |t| t.status = Status::Running);
+        let branch = snapshot::branch(&dir).await.map(|b| b.0).unwrap_or_default();
+        self.store.update(id, |t| {
+            t.status = Status::Running;
+            t.branch = branch;
+        });
         let end = self.steps(id, &dir, cancel).await;
         // O diff fica guardado: outras tarefas vão mudar a mesma pasta depois.
         if let Some(base) = self.store.task(id).and_then(|t| t.flow.base_tree) {

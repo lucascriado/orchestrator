@@ -14,8 +14,17 @@ cargo install --path .
 cd ~/projetos/meu-app && orchestrator
 ```
 
-Abre em http://localhost:4700. A pasta de trabalho também pode ser trocada em **Escolher pasta**, na tela da tarefa. Entre em **Contas**, conecte as duas e crie a primeira tarefa.
+Abre em http://localhost:4700. Cada pasta é um projeto. Entre em **Contas**, conecte as duas e crie a primeira tarefa.
 `orchestrator --help` mostra as opções.
+
+## Projetos
+
+A barra lateral separa tudo por projeto. Em cada um dá para renomear, criar tarefas, ver as **Alterações** ainda não
+commitadas, fazer commit e trocar, criar ou buscar branches. O nome só muda aqui, a pasta continua igual.
+
+- A troca de branch leva junto as alterações abertas. Se alguma fosse se perder, ela é recusada.
+- Com uma tarefa rodando, branch e commit ficam bloqueados naquele repositório.
+- O commit é local. O push continua com você.
 
 ## Agentes padrão
 

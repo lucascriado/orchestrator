@@ -3,6 +3,7 @@ use crate::accounts::{self, Input};
 use crate::engine::Engine;
 use crate::flow::valid_handle;
 use crate::model::*;
+use crate::projects;
 use crate::snapshot;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
@@ -17,9 +18,9 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
-type App = State<Arc<Engine>>;
+pub type App = State<Arc<Engine>>;
 
-pub struct Error(StatusCode, String);
+pub struct Error(pub StatusCode, pub String);
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -33,7 +34,7 @@ impl<T: ToString> From<T> for Error {
     }
 }
 
-type Res<T> = Result<T, Error>;
+pub type Res<T> = Result<T, Error>;
 
 #[derive(rust_embed::Embed)]
 #[folder = "web"]
@@ -44,7 +45,12 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/api/state", get(state))
         .route("/api/projects", post(add_project))
         .route("/api/folders", get(folders))
-        .route("/api/projects/{id}", delete(remove_project))
+        .route("/api/projects/{id}", delete(projects::remove).patch(projects::rename))
+        .route("/api/projects/{id}/git", get(projects::git))
+        .route("/api/projects/{id}/diff", get(projects::diff))
+        .route("/api/projects/{id}/branch", post(projects::switch))
+        .route("/api/projects/{id}/commit", post(projects::commit))
+        .route("/api/projects/{id}/fetch", post(projects::fetch))
         .route("/api/tasks", post(create_task))
         .route("/api/tasks/{id}", delete(delete_task))
         .route("/api/tasks/{id}/message", post(message))
@@ -216,15 +222,6 @@ pub async fn register_project(e: &Engine, path: &str, init: bool) -> Res<Project
     e.store.write(|db| db.projects.push(p.clone()));
     e.store.send(json!({"type": "reload"}));
     Ok(p)
-}
-
-async fn remove_project(State(e): App, Path(id): Path<String>) -> Res<StatusCode> {
-    if e.store.read(|db| db.tasks.iter().any(|t| t.project_id == id && t.status.active())) {
-        return Err("há uma tarefa rodando neste projeto".into());
-    }
-    e.store.write(|db| db.projects.retain(|p| p.id != id));
-    e.store.send(json!({"type": "reload"}));
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

@@ -126,45 +126,219 @@ function mentionBox(attrs, onSubmit) {
   return { ta, box };
 }
 
-/* ── início ── */
+/* ── projetos ── */
+const addProject = () => pickFolder((p) => { location.hash = "#/p/" + p.id; });
+
 function home() {
-  if (!S.projects.length) {
-    return h("div", { class: "page" },
-      h("h1", {}, "Escolha um projeto"),
-      h("p", {}, "Os agentes trabalham dentro da pasta que você escolher."),
-      h("button", { class: "primary", onclick: () => pickFolder(() => route()) }, "Escolher pasta"));
-  }
-  const submit = act(async () => {
-    const t = await (await api("POST", "/tasks", { text: ta.value, project_id: project.value, mode: mode.value })).json();
-    localStorage.project = project.value;
-    localStorage.mode = mode.value;
-    location.hash = "#/t/" + t.id;
-  });
-  const { ta, box } = mentionBox({ rows: 5, placeholder: "O que precisa ser feito? Use @ para escolher os agentes.", "aria-label": "Nova tarefa" }, submit);
-  const project = h("select", { "aria-label": "Pasta de trabalho" });
-  const where = h("p", { class: "weak small", style: "margin:8px 0 0;overflow-wrap:anywhere" });
-  const showPath = () => (where.textContent = "Trabalha em " + (S.projects.find((p) => p.id === project.value)?.path ?? ""));
-  const fill = (id) => {
-    project.replaceChildren(...S.projects.map((p) => h("option", { value: p.id, title: p.path }, p.name)));
-    if (S.projects.some((p) => p.id === id)) project.value = id;
-    showPath();
-  };
-  project.addEventListener("change", showPath);
-  const mode = h("select", { "aria-label": "Fluxo" }, Object.entries(MODES).map(([k, v]) => h("option", { value: k }, v)));
-  fill(localStorage.project);
-  if (MODES[localStorage.mode]) mode.value = localStorage.mode;
-  setTimeout(() => ta.focus());
+  const last = S.projects.find((p) => p.id === localStorage.project) ?? S.projects[0];
+  if (last) return void location.replace("#/p/" + last.id);
   return h("div", { class: "page" },
-    h("h1", {}, "Nova tarefa"),
-    h("div", { class: "composer" }, ta, box,
-      h("div", { class: "row" }, project, h("button", { onclick: () => pickFolder((p) => fill(p.id)) }, "Escolher pasta"), mode, h("span", { class: "grow" }),
-        h("button", { class: "primary", onclick: submit }, "Executar")), where),
-    h("h2", {}, "Agentes"),
-    h("div", { class: "list" }, S.agents.map((a) =>
-      h("div", { class: "item" }, h("div", { class: "row" }, h("b", {}, "@" + a.id), h("span", {}, ROLES[a.role]),
-        h("span", { class: "grow" }), h("span", { class: "weak small" }, a.model))))),
-    h("p", { class: "weak small", style: "margin-top:16px" },
-      "Sem menção, o executor é escolhido pelas palavras-chave de cada agente."));
+    h("h1", {}, "Adicione um projeto"),
+    h("p", {}, "Um projeto é uma pasta do seu computador, com as próprias tarefas e branches."),
+    h("button", { class: "primary", onclick: addProject }, "Escolher pasta"));
+}
+
+const drafts = new Map(); // projeto → texto ainda não enviado
+
+function projectView(id, tab) {
+  const get = () => S.projects.find((p) => p.id === id);
+  if (!get()) return h("div", { class: "page" }, h("h1", {}, "Projeto não encontrado"), h("p", {}, h("a", { href: "#/" }, "Ver projetos")));
+  localStorage.project = id;
+  const changes = tab === "alteracoes";
+  let git = null;
+
+  /* nome */
+  const title = h("div", { class: "row ptitle" });
+  function showTitle() {
+    title.replaceChildren(h("h1", {}, get().name),
+      h("button", { class: "plain", onclick: editTitle }, "Renomear"),
+      h("button", { class: "plain", onclick: act(async () => {
+        const n = S.tasks.filter((t) => t.project_id === id).length;
+        const hist = n ? ` e o histórico de ${n} ${n === 1 ? "tarefa" : "tarefas"}` : "";
+        if (!confirm(`Remover ${get().name}${hist} do orchestrator? A pasta no computador não muda.`)) return;
+        await api("DELETE", "/projects/" + id);
+        await load();
+        location.hash = "#/";
+      }) }, "Remover"));
+  }
+  function editTitle() {
+    const input = h("input", { value: get().name, maxLength: 60, "aria-label": "Nome do projeto" });
+    const save = act(async () => {
+      await api("PATCH", "/projects/" + id, { name: input.value });
+      await load();
+      chrome();
+      showTitle();
+    });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") showTitle(); });
+    title.replaceChildren(h("div", { class: "grow" }, input), h("button", { class: "primary", onclick: save }, "Salvar"),
+      h("button", { class: "plain", onclick: showTitle }, "Cancelar"));
+    input.focus();
+    input.select();
+  }
+  showTitle();
+
+  /* branches */
+  const branch = h("select", { "aria-label": "Branch", disabled: true });
+  const bar = h("div", { class: "row branchbar" });
+  const newBranch = h("div", { class: "row", hidden: true });
+  const tabs = h("div", { class: "tabs" });
+  const NEW = "nova";
+  function showGit(g) {
+    git = g;
+    const opts = (kind, names) => names.map((n) => h("option", { value: kind + ":" + n }, n));
+    branch.replaceChildren(...[
+      g.detached && h("option", { value: "" }, "commit " + g.branch),
+      h("optgroup", { label: "Neste computador" }, opts("local", g.local)),
+      g.remote.length && h("optgroup", { label: "Só no remoto" }, opts("remote", g.remote)),
+      h("option", { value: NEW }, "+ nova branch…"),
+    ].filter(Boolean));
+    branch.value = g.detached ? "" : "local:" + g.branch;
+    branch.disabled = false;
+    fetchBtn.hidden = !g.has_remote;
+    showTabs();
+  }
+  const showTabs = () => tabs.replaceChildren(
+    h("a", { href: "#/p/" + id, "aria-current": !changes && "page" }, "Nova tarefa"),
+    h("a", { href: `#/p/${id}/alteracoes`, "aria-current": changes && "page" }, "Alterações" + (git?.changed ? ` (${git.changed})` : "")));
+  let asked = 0;
+  async function refresh() {
+    const n = ++asked;
+    try {
+      const g = await (await api("GET", `/projects/${id}/git`)).json();
+      if (n !== asked) return;
+      if (newBranch.hidden) showGit(g);
+      if (changes) await loadChanges();
+    } catch (e) { toast(e.message); }
+  }
+  async function change(name, kind) {
+    asked++;
+    branch.disabled = true;
+    try {
+      const g = await (await api("POST", `/projects/${id}/branch`, { name, kind })).json();
+      newBranch.hidden = true;
+      showGit(g);
+      toast("Agora em " + g.branch + ".");
+      if (changes) loadChanges();
+      return true;
+    } catch (e) {
+      toast(e.message);
+      if (git && newBranch.hidden) showGit(git);
+      branch.disabled = false;
+      return false;
+    }
+  }
+  const closeNew = () => { newBranch.hidden = true; showGit(git); };
+  const nameInput = h("input", { placeholder: "nome-da-branch", "aria-label": "Nome da nova branch", spellcheck: false });
+  const create = act(() => change(nameInput.value, "new"));
+  nameInput.addEventListener("keydown", (e) => { if (e.key === "Enter") create(); if (e.key === "Escape") closeNew(); });
+  newBranch.append(h("div", { class: "grow" }, nameInput), h("button", { class: "primary", onclick: create }, "Criar"),
+    h("button", { class: "plain", onclick: closeNew }, "Cancelar"));
+  branch.addEventListener("change", () => {
+    if (branch.value === NEW) {
+      newBranch.hidden = false;
+      nameInput.value = "";
+      nameInput.focus();
+      return;
+    }
+    newBranch.hidden = true;
+    const at = branch.value.indexOf(":");
+    if (at > 0) change(branch.value.slice(at + 1), branch.value.slice(0, at));
+  });
+  const fetchBtn = h("button", { class: "plain", hidden: true, onclick: act(async () => {
+    showGit(await (await api("POST", `/projects/${id}/fetch`)).json());
+    toast("Branches atualizadas.");
+  }) }, "Buscar do remoto");
+  bar.append(h("span", { class: "weak" }, "branch"), branch, fetchBtn);
+  showTabs();
+
+  /* alterações */
+  const body = h("div");
+  const diff = h("div");
+  let shown = null;
+  async function loadChanges() {
+    const text = await (await api("GET", `/projects/${id}/diff`)).text();
+    if (text === shown) return;
+    shown = text;
+    commitBox.hidden = !text.trim();
+    renderDiff(diff, text, "Nenhuma alteração desde o último commit.");
+  }
+  const msg = h("input", { placeholder: "Mensagem do commit", "aria-label": "Mensagem do commit" });
+  const commit = act(async () => {
+    asked++;
+    const g = await (await api("POST", `/projects/${id}/commit`, { message: msg.value })).json();
+    msg.value = "";
+    showGit(g);
+    toast("Commit feito em " + g.branch + ".");
+    await loadChanges();
+  });
+  msg.addEventListener("keydown", (e) => e.key === "Enter" && commit());
+  const commitBox = h("div", { class: "row", hidden: true, style: "margin-bottom:16px" },
+    h("div", { class: "grow" }, msg), h("button", { class: "primary", onclick: commit }, "Fazer commit de tudo"));
+
+  if (changes) {
+    body.append(commitBox, diff);
+  } else {
+    const submit = act(async () => {
+      const t = await (await api("POST", "/tasks", { text: ta.value, project_id: id, mode: mode.value })).json();
+      localStorage.mode = mode.value;
+      drafts.delete(id);
+      location.hash = "#/t/" + t.id;
+    });
+    const { ta, box } = mentionBox({ rows: 5, value: drafts.get(id) ?? "", placeholder: "O que precisa ser feito? Use @ para escolher os agentes.", "aria-label": "Nova tarefa" }, submit);
+    ta.addEventListener("input", () => drafts.set(id, ta.value));
+    const mode = h("select", { "aria-label": "Fluxo" }, Object.entries(MODES).map(([k, v]) => h("option", { value: k }, v)));
+    if (MODES[localStorage.mode]) mode.value = localStorage.mode;
+    body.append(h("div", { class: "composer" }, ta, box,
+      h("div", { class: "row" }, mode, h("span", { class: "grow" }), h("button", { class: "primary", onclick: submit }, "Executar"))),
+      h("p", { class: "weak small", style: "margin-top:16px" }, "Sem menção, o executor é escolhido pelas palavras-chave de cada agente."));
+    setTimeout(() => ta.focus());
+  }
+
+  const statuses = () => S.tasks.filter((t) => t.project_id === id).map((t) => t.id + active(t)).join();
+  let was = statuses();
+  // Commits e trocas feitos fora daqui aparecem quando a pessoa volta para a aba.
+  addEventListener("focus", refresh);
+  view = {
+    update() {
+      if (!get()) return void (location.hash = "#/");
+      if (!title.querySelector("input")) showTitle();
+      const now = statuses();
+      if (now !== was) refresh();
+      was = now;
+    },
+    close: () => removeEventListener("focus", refresh),
+  };
+  refresh();
+  return h("div", { class: changes ? "page wide" : "page" }, title,
+    h("p", { class: "weak small path" }, get().path), bar, newBranch, tabs, body);
+}
+
+/** Um bloco por arquivo; o conteúdo só é montado quando aberto. */
+function renderDiff(el, text, empty) {
+  if (!text.trim()) return el.replaceChildren(h("p", { class: "weak" }, empty));
+  const MAX = 3000;
+  const files = text.trimEnd().split(/^(?=diff --git )/m).filter(Boolean).map((f) => f.trimEnd().split("\n"));
+  el.replaceChildren(...files.map((lines) => {
+    const start = lines.findIndex((l) => l.startsWith("@@"));
+    const code = start < 0 ? [] : lines.slice(start);
+    const meta = start < 0 ? lines : lines.slice(0, start);
+    const pick = (p) => meta.find((l) => l.startsWith(p))?.slice(p.length).replace(/\t$/, "");
+    const name = pick("+++ b/") ?? pick("--- a/") ?? pick("rename to ") ?? lines[0].replace(/^diff --git a\/.* b\//, "");
+    const kind = meta.some((l) => l.startsWith("new file")) ? "novo" : meta.some((l) => l.startsWith("deleted")) ? "apagado"
+      : meta.some((l) => l.startsWith("rename")) ? "renomeado" : "";
+    const count = (c) => code.filter((l) => l[0] === c).length;
+    const pre = h("pre", { class: "diff" });
+    const d = h("details", {}, h("summary", {}, h("span", { class: "fname" }, name), kind && h("span", { class: "weak" }, kind),
+      start < 0 ? h("span", { class: "weak" }, "sem texto para mostrar") : [h("span", { class: "s-done" }, "+" + count("+")), h("span", { class: "s-failed" }, "-" + count("-"))]), pre);
+    d.addEventListener("toggle", () => {
+      if (!d.open || pre.childElementCount) return;
+      const rows = (code.length ? code : meta).slice(0, MAX);
+      pre.append(...rows.map((l) => h("span", { class: { "@": "h", "+": "a", "-": "d" }[code.length ? l[0] : ""] ?? "" }, l || " ")));
+      if (code.length > MAX) pre.append(h("span", { class: "weak" }, `… mais ${code.length - MAX} linhas`));
+    });
+    d.open = files.length <= 8 && code.length > 0 && code.length <= 400;
+    return d;
+  }));
 }
 
 /** Navega pelas pastas do computador e devolve o projeto escolhido. */
@@ -247,7 +421,7 @@ function taskView(id) {
   main.className = "task";
   const head = h("div", { class: "thead" });
   const body = h("div", { class: "panes" });
-  const diffEl = h("pre", { class: "diff", hidden: true });
+  const diffEl = h("div", { class: "taskdiff", hidden: true });
   const panes = new Map();
   let showDiff = false;
 
@@ -263,12 +437,7 @@ function taskView(id) {
   async function loadDiff() {
     let text;
     try { text = await (await api("GET", `/tasks/${id}/diff`)).text(); } catch (e) { text = ""; toast(e.message); }
-    if (!text.trim()) return diffEl.replaceChildren(h("span", { class: "weak" }, "Nenhuma mudança."));
-    diffEl.replaceChildren(...text.trimEnd().split("\n").map((l) => {
-      const c = l.startsWith("diff --git") ? "f" : l.startsWith("@@") ? "h"
-        : /^(\+\+\+|---|index )/.test(l) ? "weak" : l[0] === "+" ? "a" : l[0] === "-" ? "d" : "";
-      return h("span", { class: c }, l || " ");
-    }));
+    renderDiff(diffEl, text, "Nenhuma mudança.");
   }
   function toggleDiff() {
     showDiff = !showDiff;
@@ -331,7 +500,7 @@ function taskView(id) {
       h("div", { class: "row" },
         h("b", { class: "s-" + t.status }, STATUS[t.status]),
         h("div", { class: "trail grow" }, trail),
-        project && h("span", { class: "weak", title: project.path }, project.name),
+        project && h("a", { class: "weak", href: "#/p/" + project.id, title: project.path }, project.name + (t.branch ? " · " + t.branch : "")),
         h("button", { onclick: toggleDiff }, showDiff ? "Ver terminais" : "Ver mudanças"),
         active(t) && h("button", { onclick: act(() => api("POST", `/tasks/${id}/cancel`)) }, "Parar"),
         ["failed", "cancelled"].includes(t.status) && h("button", { onclick: act(() => api("POST", `/tasks/${id}/retry`)) }, "Tentar de novo"),
@@ -552,40 +721,52 @@ function settingsView() {
       field("tempo máximo por agente (min)", num("step_timeout_secs", 60)),
       field("tempo máximo em silêncio (min)", num("idle_timeout_secs", 60))),
     h("div", { class: "row", style: "margin-top:16px" },
-      h("button", { class: "primary", onclick: act(async () => { await api("PUT", "/settings", s); toast("Ajustes salvos."); }) }, "Salvar")),
-    h("h2", {}, "Projetos"),
-    h("div", { class: "list" }, S.projects.map((p) => h("div", { class: "item" }, h("div", { class: "row" },
-      h("b", {}, p.name), h("span", { class: "grow weak small", style: "overflow-wrap:anywhere" }, p.path),
-      h("button", { class: "plain", onclick: act(async () => { await api("DELETE", "/projects/" + p.id); await load(); route(); }) }, "Remover"))))),
-    h("div", { style: "margin-top:16px" }, h("button", { onclick: () => pickFolder(() => route()) }, "Escolher pasta")));
+      h("button", { class: "primary", onclick: act(async () => { await api("PUT", "/settings", s); toast("Ajustes salvos."); }) }, "Salvar")));
 }
 
 /* ── navegação ── */
-const PAGES = { "": ["Tarefas", home], agentes: ["Agentes", agentsView], contas: ["Contas", accountsView], ajustes: ["Ajustes", settingsView] };
+const PAGES = { "": ["Projetos", home], agentes: ["Agentes", agentsView], contas: ["Contas", accountsView], ajustes: ["Ajustes", settingsView] };
 const here = () => location.hash.replace(/^#\/?/, "").split("/");
 
 function chrome() {
   const [page, id] = here();
+  const inProjects = ["", "p", "t"].includes(page);
   $("#nav").replaceChildren(...Object.entries(PAGES).map(([k, [label]]) =>
-    h("a", { href: "#/" + k, "aria-current": (k === page || (k === "" && page === "t")) && "page" }, label)));
-  const sorted = [...S.tasks].sort((a, b) => b.created - a.created);
+    h("a", { href: "#/" + k, "aria-current": (k === page || (k === "" && inProjects)) && "page" }, label)));
   const side = $("#tasks");
-  side.hidden = !sorted.length;
-  side.replaceChildren(h("a", { href: "#/", "aria-current": page === "" && "page" }, "+ nova tarefa"), ...sorted.map((t) => {
+  side.hidden = !S.projects.length && !S.tasks.length;
+  const open = page === "p" ? id : page === "t" ? S.tasks.find((t) => t.id === id)?.project_id : localStorage.project;
+  const of = (p) => S.tasks.filter((t) => t.project_id === p).sort((a, b) => b.created - a.created);
+  const row = (t) => {
     const cur = active(t) && t.steps.at(-1);
-    return h("a", { href: "#/t/" + t.id, "aria-current": page === "t" && t.id === id && "page" },
+    return h("a", { class: "sub", href: "#/t/" + t.id, "aria-current": page === "t" && t.id === id && "page" },
       h("span", { class: "t" }, t.text),
-      h("small", {}, h("span", { class: "s-" + t.status }, STATUS[t.status]), cur ? ` · @${cur.agent}` : ""));
-  }));
+      h("small", {}, h("span", { class: "s-" + t.status }, STATUS[t.status]), cur ? ` · @${cur.agent}` : t.branch ? ` · ${t.branch}` : ""));
+  };
+  const lost = S.tasks.filter((t) => !S.projects.some((p) => p.id === t.project_id));
+  side.replaceChildren(
+    h("div", { class: "row sidehead" }, h("span", { class: "grow weak small" }, "Projetos"),
+      h("button", { class: "plain", onclick: addProject }, "+ adicionar")),
+    ...S.projects.flatMap((p) => {
+      const tasks = of(p.id);
+      const n = (s) => tasks.filter(s).length;
+      const run = n(active), wait = n((t) => t.status === "attention");
+      return [h("a", { class: "proj", href: "#/p/" + p.id, title: p.path, "aria-current": page === "p" && p.id === id && "page" },
+        h("span", { class: "t" }, p.name),
+        run ? h("small", { class: "s-running" }, `${run} rodando`) : wait ? h("small", { class: "s-attention" }, `${wait} esperando`)
+          : tasks.length > 0 && h("small", {}, String(tasks.length))),
+      ...(p.id === open ? tasks.map(row) : [])];
+    }),
+    ...(lost.length ? [h("div", { class: "sidehead weak small" }, "De projetos removidos"), ...lost.map(row)] : []));
 }
 function route() {
   view?.close?.();
   view = null;
   chrome();
-  const [page, id] = here();
+  const [page, id, tab] = here();
   const main = $("#main");
   main.className = "";
-  const el = page === "t" ? taskView(id) : (PAGES[page] ?? PAGES[""])[1]();
+  const el = page === "t" ? taskView(id) : page === "p" ? projectView(id, tab) : (PAGES[page] ?? PAGES[""])[1]();
   if (el) main.replaceChildren(el);
 }
 
@@ -616,7 +797,7 @@ function connect() {
   ws.onclose = () => { $("#offline").hidden = false; setTimeout(connect, 1500); };
 }
 
-addEventListener("hashchange", route);
+addEventListener("hashchange", () => { $("#toast").hidden = true; route(); });
 // O xterm mede a fonte ao abrir; sem isso as colunas saem erradas.
 await Promise.all([document.fonts.load("13px OpenMono"), document.fonts.load("700 13px OpenMono")]).catch(() => {});
 connect();
