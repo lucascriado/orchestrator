@@ -63,6 +63,55 @@ const act = (fn) => async (e) => {
   if (b) b.disabled = false;
 };
 
+/* ── em andamento ── */
+/** Quadradinhos que varrem de um lado ao outro. O atraso vem do relógio, para a
+    animação não recomeçar quando o trecho da tela é refeito. */
+const loader = () => h("span", { class: "loader", "aria-hidden": "true", style: `--t:-${Date.now() % 1200}ms` },
+  ...Array.from({ length: 5 }, () => h("i")));
+
+/* ── avisos na aba ── */
+/** Tarefas que terminaram e a pessoa ainda não abriu. */
+let unseen = new Set();
+const readUnseen = () => { try { unseen = new Set(JSON.parse(localStorage.unseen ?? "[]")); } catch { unseen = new Set(); } };
+const saveUnseen = () => (localStorage.unseen = JSON.stringify([...unseen]));
+const looking = (id) => document.visibilityState === "visible" && document.hasFocus() && here()[0] === "t" && here()[1] === id;
+
+/** Compara com o estado anterior e marca o que acabou de terminar. */
+function noteFinished(before, after) {
+  const was = new Map(before.map((t) => [t.id, active(t)]));
+  for (const t of after) {
+    if (active(t)) unseen.delete(t.id);
+    else if (was.get(t.id) && t.status !== "cancelled" && !looking(t.id)) unseen.add(t.id);
+  }
+  saveUnseen();
+}
+function markSeen() {
+  const [page, id] = here();
+  if (page === "t" && looking(id) && unseen.delete(id)) { saveUnseen(); chrome(); }
+}
+
+let frame = 0;
+function tabIcon() {
+  const news = S.tasks.filter((t) => unseen.has(t.id));
+  const running = S.tasks.some((t) => t.status === "running");
+  document.title = (news.length ? `(${news.length}) ` : "") + "orchestrator";
+  const side = ["M3 4h10", "M12 3v10", "M13 12H3", "M4 13V3"];
+  const box = side.map((d, i) => `<path d="${d}" stroke="${!running || i === frame % 4 ? "#fafafa" : "#5c5c5c"}" stroke-width="2"/>`).join("");
+  const bad = news.some((t) => t.status !== "done");
+  const n = news.length > 9 ? "+" : news.length;
+  const badge = news.length ? `<path d="M6 6h10v10H6z" fill="${bad ? "#e5a84b" : "#4cc38a"}"/>
+    <text x="11" y="14.4" font-family="monospace" font-size="10" font-weight="700" text-anchor="middle" fill="#0c0c0c">${n}</text>` : "";
+  const href = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z" fill="#161616"/>${box}${badge}</svg>`);
+  const link = $("link[rel=icon]");
+  if (link.href !== href) link.href = href;
+}
+setInterval(() => { if (S.tasks.some((t) => t.status === "running")) { frame++; tabIcon(); } }, 500);
+addEventListener("focus", markSeen);
+document.addEventListener("visibilitychange", markSeen);
+// Outra janela do orchestrator viu a tarefa.
+addEventListener("storage", (e) => { if (e.key === "unseen") { readUnseen(); chrome(); } });
+readUnseen();
+
 /* ── terminais ── */
 const THEME = {
   background: "#0c0c0c", foreground: "#dbdbdb", cursor: "#dbdbdb", selectionBackground: "#4b4b4b",
@@ -565,7 +614,7 @@ function taskView(id) {
     const info = h("span");
     const host = h("div", { class: "term" });
     const el = h("section", { class: "pane", "aria-label": "Terminal de @" + agent },
-      h("div", { class: "bar" }, h("b", {}, "@" + agent), info), host);
+      h("div", { class: "bar" }, h("b", {}, "@" + agent), h("div", { class: "side" }, info, loader())), host);
     if (!panes.size) body.replaceChildren();
     body.append(el);
     const t = terminal(host);
@@ -602,9 +651,10 @@ function taskView(id) {
       h("span", { class: "s-" + s.status, title: STATUS[s.status] }, `@${s.agent} ${secs(s)}`)]);
     head.replaceChildren(
       h("div", { class: "title" }, t.text),
-      t.attachments.length > 0 && images,
+      ...(t.attachments.length ? [images] : []),
       h("div", { class: "row" },
         h("b", { class: "s-" + t.status }, STATUS[t.status]),
+        t.status === "running" && loader(),
         h("div", { class: "trail grow" }, trail),
         project && h("a", { class: "weak", href: "#/p/" + project.id, title: project.path }, project.name + (t.branch ? " · " + t.branch : "")),
         h("button", { onclick: toggleDiff }, showDiff ? "Ver terminais" : "Ver mudanças"),
@@ -839,6 +889,7 @@ function chrome() {
   const inProjects = ["", "p", "t"].includes(page);
   $("#nav").replaceChildren(...Object.entries(PAGES).map(([k, [label]]) =>
     h("a", { href: "#/" + k, "aria-current": (k === page || (k === "" && inProjects)) && "page" }, label)));
+  tabIcon();
   const side = $("#tasks");
   side.hidden = !S.projects.length && !S.tasks.length;
   const open = page === "p" ? id : page === "t" ? S.tasks.find((t) => t.id === id)?.project_id : localStorage.project;
@@ -846,8 +897,9 @@ function chrome() {
   const row = (t) => {
     const cur = active(t) && t.steps.at(-1);
     return h("a", { class: "sub", href: "#/t/" + t.id, "aria-current": page === "t" && t.id === id && "page" },
+      unseen.has(t.id) && h("span", { class: "new" + (t.status === "done" ? "" : " bad"), role: "img", "aria-label": "nova resposta" }),
       h("span", { class: "t" }, t.text.replace(TOKEN, "").trim() || "imagem"),
-      h("small", {}, h("span", { class: "s-" + t.status }, STATUS[t.status]), cur ? ` · @${cur.agent}` : t.branch ? ` · ${t.branch}` : ""));
+      h("small", {}, h("span", { class: "s-" + t.status }, STATUS[t.status]), t.status === "running" && loader(), cur ? ` · @${cur.agent}` : t.branch ? ` · ${t.branch}` : ""));
   };
   const lost = S.tasks.filter((t) => !S.projects.some((p) => p.id === t.project_id));
   side.replaceChildren(
@@ -856,9 +908,10 @@ function chrome() {
     ...S.projects.flatMap((p) => {
       const tasks = of(p.id);
       const n = (s) => tasks.filter(s).length;
-      const run = n(active), wait = n((t) => t.status === "attention");
+      const run = n(active), wait = n((t) => t.status === "attention"), fresh = n((t) => unseen.has(t.id));
       return [h("a", { class: "proj", href: "#/p/" + p.id, title: p.path, "aria-current": page === "p" && p.id === id && "page" },
         h("span", { class: "t" }, p.name),
+        fresh > 0 && h("span", { class: "count" + (n((t) => unseen.has(t.id) && t.status !== "done") ? " bad" : ""), "aria-label": fresh === 1 ? "1 resposta nova" : fresh + " respostas novas" }, String(fresh)),
         run ? h("small", { class: "s-running" }, `${run} rodando`) : wait ? h("small", { class: "s-attention" }, `${wait} esperando`)
           : tasks.length > 0 && h("small", {}, String(tasks.length))),
       ...(p.id === open ? tasks.map(row) : [])];
@@ -869,6 +922,7 @@ function route() {
   view?.close?.();
   view = null;
   chrome();
+  markSeen();
   const [page, id, tab] = here();
   const main = $("#main");
   main.className = "";
@@ -877,7 +931,10 @@ function route() {
 }
 
 async function load() {
-  S = await (await api("GET", "/state")).json();
+  const next = await (await api("GET", "/state")).json();
+  noteFinished(S.tasks, next.tasks);
+  unseen = new Set([...unseen].filter((id) => next.tasks.some((t) => t.id === id)));
+  S = next;
 }
 let first = true;
 function connect() {
@@ -893,8 +950,12 @@ function connect() {
     if (e.type === "term") return view?.term?.(e);
     if (e.type === "task") {
       const i = S.tasks.findIndex((t) => t.id === e.task.id);
+      noteFinished(i < 0 ? [] : [S.tasks[i]], [e.task]);
       if (i < 0) S.tasks.push(e.task); else S.tasks[i] = e.task;
-    } else if (e.type === "deleted") S.tasks = S.tasks.filter((t) => t.id !== e.id);
+    } else if (e.type === "deleted") {
+      S.tasks = S.tasks.filter((t) => t.id !== e.id);
+      if (unseen.delete(e.id)) saveUnseen();
+    }
     else await load().catch(() => {});
     chrome();
     view?.update?.();
