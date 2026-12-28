@@ -1,5 +1,6 @@
 //! Estado em um arquivo JSON e um log de terminal por agente de cada tarefa.
 use crate::model::*;
+use crate::usage::{self, Spent};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,13 +19,15 @@ pub struct Db {
     #[serde(default)]
     pub tasks: Vec<Task>,
     #[serde(default)]
+    pub spent: Vec<Spent>,
+    #[serde(default)]
     pub next_id: u64,
     /// Versão do formato, para completar arquivos de versões antigas uma única vez.
     #[serde(default)]
     pub version: u32,
 }
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Traz as novidades para quem já usava, sem desfazer o que a pessoa ajustou.
 fn migrate(db: &mut Db) {
@@ -41,6 +44,9 @@ fn migrate(db: &mut Db) {
         if db.settings.max_steps == 8 {
             db.settings.max_steps = Settings::default().max_steps;
         }
+    }
+    if db.version < 2 {
+        db.spent = usage::from_tasks(&db.tasks, &db.agents);
     }
     db.version = VERSION;
 }
@@ -63,7 +69,7 @@ impl Store {
         let mut db: Db = match std::fs::read(&file) {
             Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} está corrompido", file.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Db { agents: default_agents(), settings: Settings::default(), projects: vec![], tasks: vec![], next_id: 1, version: VERSION }
+                Db { agents: default_agents(), settings: Settings::default(), projects: vec![], tasks: vec![], spent: vec![], next_id: 1, version: VERSION }
             }
             Err(e) => return Err(e).context(format!("lendo {}", file.display())),
         };

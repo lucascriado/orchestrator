@@ -8,6 +8,7 @@ mod projects;
 mod runner;
 mod snapshot;
 mod store;
+mod usage;
 #[cfg(all(test, unix))]
 mod e2e;
 

@@ -274,3 +274,12 @@ async fn images_reach_both_clis_once_per_session() {
     assert!(w.file("claude.3.in").contains("anexo2.png") && !w.file("claude.3.in").contains("anexo1.png"));
     assert_eq!(t.attachments.len(), 2);
 }
+
+#[tokio::test]
+async fn spent_survives_deleting_the_task() {
+    let w = World::new("echo x >> a.txt", "OUT=APROVADO").await;
+    let t = w.go("crie a api", Mode::Padrao).await;
+    w.engine.store.delete_task(&t.id);
+    let runs = w.engine.store.read(|db| db.spent.iter().map(|s| (s.provider, s.runs)).collect::<Vec<_>>());
+    assert_eq!(runs, [(Provider::Claude, 1), (Provider::Opencode, 1)]);
+}

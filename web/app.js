@@ -81,7 +81,10 @@ function noteFinished(before, after) {
   const was = new Map(before.map((t) => [t.id, active(t)]));
   for (const t of after) {
     if (active(t)) unseen.delete(t.id);
-    else if (was.get(t.id) && t.status !== "cancelled" && !looking(t.id)) unseen.add(t.id);
+    else if (was.get(t.id)) {
+      quietUsage();
+      if (t.status !== "cancelled" && !looking(t.id)) unseen.add(t.id);
+    }
   }
   saveUnseen();
 }
@@ -556,7 +559,7 @@ const secs = (s) => {
   const n = Math.round(((s.ended ?? Date.now()) - s.started) / 1000);
   return n < 60 ? `${n}s` : `${Math.floor(n / 60)}m${String(n % 60).padStart(2, "0")}s`;
 };
-const kilo = (n) => (n < 1000 ? String(n) : (n / 1000).toFixed(1).replace(".", ",") + "k");
+const kilo = (n) => (n < 1000 ? String(n) : n < 999950 ? (n / 1000).toFixed(1).replace(".", ",") + "k" : (n / 1e6).toFixed(1).replace(".", ",") + "M");
 
 function taskView(id) {
   const get = () => S.tasks.find((t) => t.id === id);
@@ -855,9 +858,93 @@ function accountsView() {
   view = { close() { session?.close(); } };
   return h("div", { class: "page" },
     h("h1", {}, "Contas"),
-    h("p", {}, "O login é feito pela própria CLI, no terminal abaixo. O orchestrator não vê nem guarda suas credenciais."),
+    h("p", {}, "O login é feito pela própria CLI, no terminal abaixo. O orchestrator não guarda suas credenciais; só lê a chave do OpenCode Go para consultar o uso em opencode.ai."),
     body,
     h("div", { class: "row", style: "margin-top:16px" }, h("button", { onclick: act(() => refresh(true)) }, "Verificar de novo")));
+}
+
+/* ── uso ── */
+let U = null; // { claude, opencode, spent }
+const BRANDS = { claude: "Claude", opencode: "Go" };
+async function loadUsage(force = false) {
+  U = await (await api("GET", "/usage" + (force ? "?force=true" : ""))).json();
+  usageBar();
+  view?.usage?.();
+}
+const quietUsage = () => loadUsage().catch(() => {});
+setInterval(() => document.visibilityState === "visible" && quietUsage(), 5 * 60 * 1000);
+
+const heat = (p) => (p >= 90 ? "bad" : p >= 70 ? "warn" : "");
+const meter = (w, label) => h("span", { class: "meter " + heat(w.percent), role: "meter", "aria-label": label,
+  "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(w.percent) }, h("i", { style: `width:${w.percent}%` }));
+/** Resumo no topo: a janela mais apertada de cada assinatura. */
+function usageBar() {
+  const el = $("#usage");
+  const items = Object.entries(BRANDS).flatMap(([id, name]) => {
+    const ws = U?.[id].windows ?? [];
+    if (!ws.length) return [];
+    const w = ws.reduce((a, b) => (b.percent > a.percent ? b : a));
+    return [h("span", { title: ws.map((w) => `${w.name}: ${Math.round(w.percent)}%`).join("\n") },
+      name, meter(w, `${name}, ${w.name}`), Math.round(w.percent) + "%")];
+  });
+  el.hidden = !items.length;
+  el.replaceChildren(...items);
+}
+function renews(v) {
+  const at = new Date(typeof v === "number" && v < 1e12 ? v * 1000 : v ?? NaN);
+  const min = Math.ceil((at - Date.now()) / 60000);
+  if (isNaN(min)) return "";
+  if (min <= 0) return "já renovou";
+  if (min < 60) return `renova em ${min} min`;
+  if (min < 24 * 60) return `renova em ${Math.floor(min / 60)}h${String(min % 60).padStart(2, "0")}`;
+  return "renova " + at.toLocaleString("pt-BR", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+function usageView() {
+  const body = h("div");
+  const spent = () => {
+    const since = (days) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - days + 1); return d.getTime(); };
+    const starts = [since(1), since(7), since(30)];
+    const models = new Map();
+    for (const r of U.spent) {
+      const key = r.provider + " " + r.model;
+      const m = models.get(key) ?? models.set(key, { ...r, cols: starts.map(() => ({ runs: 0, input: 0, output: 0 })) }).get(key);
+      starts.forEach((s, i) => {
+        if (r.hour < s) return;
+        m.cols[i].runs += r.runs; m.cols[i].input += r.tokens.input; m.cols[i].output += r.tokens.output;
+      });
+    }
+    const rows = [...models.values()].filter((m) => m.cols[2].runs).sort((a, b) => b.cols[2].output - a.cols[2].output);
+    if (!rows.length) return h("p", { class: "weak" }, "Nenhum agente rodou nos últimos 30 dias.");
+    const sum = [0, 1, 2].map((i) => rows.reduce((a, m) => ({ runs: a.runs + m.cols[i].runs, input: a.input + m.cols[i].input, output: a.output + m.cols[i].output }), { runs: 0, input: 0, output: 0 }));
+    const cells = (cols) => cols.map((c) => h("td", {}, c.runs ? [`${kilo(c.input)} ↑ ${kilo(c.output)} ↓`, h("small", {}, c.runs === 1 ? "1 execução" : c.runs + " execuções")] : "-"));
+    return h("div", { class: "scroll" }, h("table", { class: "usage" },
+      h("thead", {}, h("tr", {}, ["Modelo", "Hoje", "7 dias", "30 dias"].map((t) => h("th", { scope: "col" }, t)))),
+      h("tbody", {}, rows.map((m) => h("tr", {}, h("th", { scope: "row" }, m.model.split("/").pop(), h("small", {}, PROVIDERS[m.provider])), cells(m.cols)))),
+      rows.length > 1 && h("tfoot", {}, h("tr", {}, h("th", { scope: "row" }, "Total"), cells(sum)))));
+  };
+  function draw() {
+    if (!U) return body.replaceChildren(h("p", { class: "weak" }, "Consultando…"));
+    body.replaceChildren(
+      h("div", { class: "list" }, Object.keys(BRANDS).map((id) => {
+        const l = U[id];
+        return h("div", { class: "item" },
+          h("div", { class: "row" }, h("b", { class: "grow" }, id === "opencode" ? "OpenCode Go" : PROVIDERS[id]),
+            l.windows.length > 0 && h("span", { class: "weak small" }, "lido às " + new Date(l.at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }))),
+          l.windows.map((w) => h("div", { class: "limit" }, h("span", {}, w.name), meter(w, w.name),
+            h("b", {}, Math.round(w.percent) + "%"), h("span", { class: "weak small" }, renews(w.resets)))),
+          l.error && h("div", { class: "small weak" }, l.error[0].toUpperCase() + l.error.slice(1) + "."),
+          l.extra && h("div", { class: "note" }, "O uso extra está ligado nesta conta: passando do limite, a Anthropic cobra à parte. Dá para desligar em claude.ai, em Configurações › Uso."));
+      })),
+      h("h2", {}, "Gasto pelo orchestrator"),
+      h("p", { class: "small" }, "Tokens de entrada ↑ e saída ↓, sem contar o cache. Os limites acima valem para a conta toda, inclusive o que você usa fora daqui."),
+      spent());
+  }
+  draw();
+  view = { usage: draw };
+  loadUsage().catch((e) => toast(e.message));
+  return h("div", { class: "page" }, h("h1", {}, "Uso"),
+    h("p", {}, "Quanto das suas assinaturas já foi usado. Consultar não gasta tokens."), body,
+    h("div", { class: "row", style: "margin-top:16px" }, h("button", { onclick: act(() => loadUsage(true)) }, "Atualizar")));
 }
 
 /* ── ajustes ── */
@@ -881,7 +968,7 @@ function settingsView() {
 }
 
 /* ── navegação ── */
-const PAGES = { "": ["Projetos", home], agentes: ["Agentes", agentsView], contas: ["Contas", accountsView], ajustes: ["Ajustes", settingsView] };
+const PAGES = { "": ["Projetos", home], agentes: ["Agentes", agentsView], uso: ["Uso", usageView], contas: ["Contas", accountsView], ajustes: ["Ajustes", settingsView] };
 const here = () => location.hash.replace(/^#\/?/, "").split("/");
 
 function chrome() {
@@ -942,7 +1029,7 @@ function connect() {
   ws.onopen = async () => {
     $("#offline").hidden = true;
     try { await load(); } catch { return ws.close(); }
-    if (first) route(); else { chrome(); view?.update?.(); view?.resync?.(); }
+    if (first) { route(); quietUsage(); } else { chrome(); view?.update?.(); view?.resync?.(); }
     first = false;
   };
   ws.onmessage = async (m) => {

@@ -26,6 +26,15 @@ commitadas, fazer commit e trocar, criar ou buscar branches. O nome só muda aqu
 - Com uma tarefa rodando, branch e commit ficam bloqueados naquele repositório.
 - O commit é local. O push continua com você.
 
+## Uso
+
+A aba **Uso** mostra quanto das assinaturas já foi gasto e quando renova, e o topo da página traz a janela mais apertada
+de cada uma: 5 horas e semana no Claude; 5 horas, semana e mês no OpenCode Go. Embaixo, os tokens que o orchestrator
+gastou hoje, em 7 e em 30 dias, por modelo.
+
+- Consultar não gasta tokens. No Claude, quem responde é a própria CLI.
+- No OpenCode Go, a chave é lida do arquivo de login da CLI e enviada só para `opencode.ai`.
+
 ## Agentes padrão
 
 | Agente        | Papel   | CLI         | Modelo                            |

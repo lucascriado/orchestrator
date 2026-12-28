@@ -66,6 +66,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/api/settings", put(put_settings))
         .route("/api/accounts", get(get_accounts))
         .route("/api/models", get(models))
+        .route("/api/usage", get(usage))
         .route("/ws", get(events))
         .route("/ws/pty/{provider}/{action}", get(pty))
         .fallback(asset)
@@ -360,6 +361,18 @@ async fn put_settings(State(e): App, Json(s): Json<Settings>) -> Res<StatusCode>
     e.store.write(|db| db.settings = s);
     e.store.send(json!({"type": "reload"}));
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn usage(State(e): App, Query(q): Query<UsageQuery>) -> Json<serde_json::Value> {
+    let get = |p| e.limits.get(&e.bins, p, q.force);
+    let (claude, opencode) = tokio::join!(get(Provider::Claude), get(Provider::Opencode));
+    Json(json!({"claude": claude, "opencode": opencode, "spent": e.store.read(|db| db.spent.clone())}))
 }
 
 async fn get_accounts(State(e): App) -> Json<serde_json::Value> {
