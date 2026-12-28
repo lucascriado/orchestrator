@@ -18,6 +18,7 @@ pub struct Engine {
     /// Uma tarefa por repositório de cada vez: duas editando a mesma pasta se atropelam.
     locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     running: Mutex<HashMap<String, CancellationToken>>,
+    pub limits: crate::usage::Cache,
 }
 
 /// Como a rodada parou.
@@ -25,7 +26,7 @@ struct End(Status, String);
 
 impl Engine {
     pub fn new(store: Store, bins: Bins) -> Arc<Self> {
-        Arc::new(Self { store, bins, locks: Default::default(), running: Default::default() })
+        Arc::new(Self { store, bins, locks: Default::default(), running: Default::default(), limits: Default::default() })
     }
 
     pub fn create(self: &Arc<Self>, text: &str, project_id: &str, mode: Mode, images: &[NewAttachment]) -> Result<Task, String> {
@@ -345,6 +346,7 @@ impl Engine {
                     }
                 }
             }
+            self.store.write(|db| crate::usage::record(&mut db.spent, ended, agent.provider, &agent.model, &out.tokens));
             self.store.update(id, |t| {
                 let s = &mut t.steps[n];
                 s.status = status;
