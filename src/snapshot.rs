@@ -8,6 +8,8 @@ use tokio::process::Command;
 async fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<String> {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null());
+    // Mensagens em inglês, para reconhecer "not a git repository".
+    c.env("LC_ALL", "C");
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -23,7 +25,13 @@ pub async fn root(dir: &Path) -> Result<PathBuf> {
 }
 
 pub async fn init(dir: &Path) -> Result<()> {
-    git(dir, None, &["init", "-q"]).await.map(|_| ())
+    git(dir, None, &["init", "-q"]).await?;
+    // Sem .gitignore, cada foto da pasta leria todas as dependências. Este arquivo
+    // fica dentro do .git e não aparece no projeto.
+    let info = dir.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    std::fs::write(info.join("exclude"), "node_modules/\nvendor/\ntarget/\n.venv/\nvenv/\n__pycache__/\n")?;
+    Ok(())
 }
 
 pub async fn take(dir: &Path) -> Result<String> {

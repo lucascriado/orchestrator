@@ -11,9 +11,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -43,6 +43,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/api/state", get(state))
         .route("/api/projects", post(add_project))
+        .route("/api/folders", get(folders))
         .route("/api/projects/{id}", delete(remove_project))
         .route("/api/tasks", post(create_task))
         .route("/api/tasks/{id}", delete(delete_task))
@@ -125,27 +126,89 @@ async fn add_project(State(e): App, Json(b): Json<NewProject>) -> Res<Json<Proje
     register_project(&e, &b.path, b.init).await.map(Json)
 }
 
-pub async fn register_project(e: &Engine, path: &str, init: bool) -> Res<Project> {
+fn expand(path: &str) -> Res<PathBuf> {
     let path = path.trim();
-    let expanded = match (path.strip_prefix('~'), std::env::home_dir()) {
+    let full = match (path.strip_prefix('~'), std::env::home_dir()) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => home.join(rest.trim_start_matches(['/', '\\'])),
         _ => PathBuf::from(path),
     };
-    if !expanded.is_absolute() {
+    if !full.is_absolute() {
         return Err("use o caminho completo da pasta".into());
     }
-    if !expanded.is_dir() {
+    if !full.is_dir() {
         return Err("essa pasta não existe".into());
     }
-    if snapshot::root(&expanded).await.is_err() {
+    // Remontar pelos componentes tira barras repetidas e a do final.
+    Ok(full.components().collect())
+}
+
+#[derive(Serialize)]
+struct Folder {
+    name: String,
+    path: String,
+    git: bool,
+}
+
+fn subfolders(dir: &FsPath) -> Res<Vec<Folder>> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("não consegui abrir {}: {e}", dir.display()))?;
+    let mut out: Vec<Folder> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, _)| !name.starts_with(['.', '$']))
+        .map(|(name, p)| Folder { name, git: p.join(".git").exists(), path: p.to_string_lossy().into_owned() })
+        .collect();
+    out.sort_by_key(|f| f.name.to_lowercase());
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct FolderQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// Navegação para o seletor de pastas: só nomes de pastas, nunca arquivos.
+async fn folders(Query(q): Query<FolderQuery>) -> Res<Json<serde_json::Value>> {
+    tokio::task::spawn_blocking(move || {
+        let dir = expand(if q.path.trim().is_empty() { "~" } else { &q.path })?;
+        let drives: Vec<String> = if cfg!(windows) {
+            ('C'..='Z').map(|c| format!("{c}:\\")).filter(|d| FsPath::new(d).is_dir()).collect()
+        } else {
+            vec![]
+        };
+        Ok(Json(json!({
+            "path": dir.to_string_lossy(),
+            "parent": dir.parent().map(|p| p.to_string_lossy()),
+            "git": dir.join(".git").exists(),
+            "folders": subfolders(&dir)?,
+            "drives": drives,
+        })))
+    })
+    .await?
+}
+
+pub async fn register_project(e: &Engine, path: &str, init: bool) -> Res<Project> {
+    let full = expand(path)?;
+    if let Err(err) = snapshot::root(&full).await {
+        // Outros erros (git ausente, pasta de outro dono) não se resolvem com git init.
+        if !err.to_string().contains("not a git repository") {
+            return Err(err.into());
+        }
+        if full.parent().is_none() || std::env::home_dir().is_some_and(|h| h == full) {
+            return Err("essa pasta é ampla demais; escolha a pasta de um projeto".into());
+        }
+        let inner = subfolders(&full)?.into_iter().find(|f| f.git);
+        if let Some(f) = inner {
+            return Err(format!("essa pasta reúne vários projetos; escolha um deles, como {}", f.name).into());
+        }
         if !init {
             return Err(Error(StatusCode::CONFLICT, "a pasta não é um repositório git; ele é usado para saber o que cada tarefa mudou".into()));
         }
-        snapshot::init(&expanded).await?;
+        snapshot::init(&full).await?;
     }
-    let full = snapshot::root(&expanded).await?;
     let path = full.to_string_lossy().into_owned();
-    if let Some(p) = e.store.read(|db| db.projects.iter().find(|p| p.path == path).cloned()) {
+    if let Some(p) = e.store.read(|db| db.projects.iter().find(|p| FsPath::new(&p.path) == full).cloned()) {
         return Ok(p);
     }
     let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
@@ -237,6 +300,13 @@ async fn put_agents(State(e): App, Json(mut agents): Json<Vec<Agent>>) -> Res<St
         if a.model.is_empty() || a.model.starts_with('-') || a.effort.starts_with('-') {
             return Err(format!("modelo ou esforço inválido em @{}", a.id).into());
         }
+    }
+    if let Some(a) = agents.iter().find(|a| (a.provider == Provider::Opencode) != a.model.contains('/')) {
+        return Err(match a.provider {
+            Provider::Opencode => format!("@{}: no OpenCode o modelo tem a forma provedor/modelo", a.id),
+            Provider::Claude => format!("@{}: {} é um modelo do OpenCode, não do Claude Code", a.id, a.model),
+        }
+        .into());
     }
     let mut ids: Vec<_> = agents.iter().map(|a| a.id.clone()).collect();
     ids.sort();

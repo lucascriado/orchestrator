@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// Distribui a tarefa e desempata impasses.
+    Manage,
     Plan,
     Execute,
     Review,
@@ -17,8 +19,8 @@ pub enum Provider {
     Opencode,
 }
 
-/// O que um agente executor pode fazer sem perguntar. Planejador e revisor são
-/// sempre somente leitura, independentemente deste campo.
+/// O que um agente executor pode fazer sem perguntar. Gestor, planejador e revisor
+/// são sempre somente leitura, independentemente deste campo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permission {
@@ -62,7 +64,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { max_fix_rounds: 1, max_steps: 8, step_timeout_secs: 1200, idle_timeout_secs: 300 }
+        Self { max_fix_rounds: 1, max_steps: 10, step_timeout_secs: 1200, idle_timeout_secs: 300 }
     }
 }
 
@@ -82,6 +84,8 @@ pub enum Mode {
     Padrao,
     /// Plano, execução e revisão.
     Completo,
+    /// O gestor escolhe quem participa.
+    Gestor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +154,12 @@ pub struct Flow {
     pub reviewed_tree: Option<String>,
     pub open_findings: bool,
     pub plan: Option<String>,
+    /// Gestor desta rodada, chamado também para desempatar.
+    #[serde(default)]
+    pub manager: Option<String>,
+    /// O desempate já foi usado; só existe um por rodada.
+    #[serde(default)]
+    pub arbitrated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,10 +188,24 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn manager(provider: Provider, model: &str, effort: &str) -> Agent {
+    Agent {
+        id: "gestor".into(),
+        role: Role::Manage,
+        provider,
+        model: model.into(),
+        effort: effort.into(),
+        permission: Permission::Dev,
+        instructions: String::new(),
+        keywords: vec![],
+    }
+}
+
 pub fn default_agents() -> Vec<Agent> {
     let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
     let deepseek = "opencode-go/deepseek-v4.1-flash";
     vec![
+        manager(Provider::Opencode, deepseek, ""),
         Agent {
             id: "planejador".into(),
             role: Role::Plan,

@@ -14,13 +14,14 @@ cargo install --path .
 cd ~/projetos/meu-app && orchestrator
 ```
 
-Abre em http://localhost:4700. Entre em **Contas**, conecte as duas e crie a primeira tarefa.
+Abre em http://localhost:4700. A pasta de trabalho também pode ser trocada em **Escolher pasta**, na tela da tarefa. Entre em **Contas**, conecte as duas e crie a primeira tarefa.
 `orchestrator --help` mostra as opções.
 
 ## Agentes padrão
 
 | Agente        | Papel   | CLI         | Modelo                            |
 | ------------- | ------- | ----------- | --------------------------------- |
+| `@gestor`     | coordena | OpenCode   | `opencode-go/deepseek-v4.1-flash` |
 | `@planejador` | planeja | OpenCode    | `opencode-go/deepseek-v4.1-flash` |
 | `@backend`    | executa | Claude Code | `claude-opus-5-6`                 |
 | `@frontend`   | executa | Claude Code | `claude-opus-5-6`                 |
@@ -37,9 +38,11 @@ Dá para mudar tudo em **Agentes**. No Go, os modelos DeepSeek só funcionam dep
 | rápido   | executa                      |
 | padrão   | executa → revisa             |
 | completo | planeja → executa → revisa   |
+| gestor   | o gestor escolhe quem participa e desempata |
 
 - `@backend crie a rota e @frontend a tela`: os dois trabalham, nessa ordem.
 - `@revisor olha o que eu fiz`: só revisa o que ainda não foi commitado e não corrige nada.
+- `@gestor …`: o gestor distribui a tarefa. Se revisor e executor travarem, ele decide, uma vez por rodada.
 - `@planejador …`: planeja e segue para a execução.
 - Sem `@`, o executor é escolhido pelas palavras-chave de cada agente.
 - Um agente chama outro terminando a resposta com uma linha que começa com `@agente:`.
@@ -47,7 +50,7 @@ Dá para mudar tudo em **Agentes**. No Go, os modelos DeepSeek só funcionam dep
 
 ## Por que não fica em looping
 
-Nenhum modelo decide quem roda: isso é código (`src/flow.rs`, `src/engine.rs`).
+As regras são código (`src/flow.rs`, `src/engine.rs`). O gestor só entra quando você o escolhe, e não passa dos limites.
 
 - O revisor recebe o diff pronto e só pode barrar por bug, segurança, perda de dados ou requisito não atendido.
 - Há uma rodada de correção. A segunda revisão vê só o que mudou desde a primeira.
@@ -67,12 +70,14 @@ deixe **Use balance** desligado para o Go não gastar saldo ao passar do limite.
 ## Segurança
 
 - O servidor só escuta em `127.0.0.1` e recusa requisições vindas de outros sites.
-- Planejador e revisor só leem arquivos. Executores editam e rodam comandos comuns de desenvolvimento; o resto é
+- Gestor, planejador e revisor só leem arquivos. Executores editam e rodam comandos comuns de desenvolvimento; o resto é
   negado. Isso evita acidentes, mas não é uma sandbox: `npm` ou `python` podem executar qualquer coisa.
 - Os agentes são instruídos a não fazer commit nem push. As mudanças ficam na pasta para você conferir.
 - Tarefas e terminais ficam em `~/.orchestrator`.
 
-Tarefas do mesmo projeto rodam uma de cada vez; de projetos diferentes, em paralelo. O que você editar na pasta
+Para atualizar: `git pull` e `cargo install --path .` na pasta do orchestrator, com ele fechado.
+
+Tarefas do mesmo repositório rodam uma de cada vez; de projetos diferentes, em paralelo. O que você editar na pasta
 durante uma tarefa entra no diff dela.
 
 ## Desenvolver

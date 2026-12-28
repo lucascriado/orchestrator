@@ -19,6 +19,30 @@ pub struct Db {
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub next_id: u64,
+    /// Versão do formato, para completar arquivos de versões antigas uma única vez.
+    #[serde(default)]
+    pub version: u32,
+}
+
+const VERSION: u32 = 1;
+
+/// Traz as novidades para quem já usava, sem desfazer o que a pessoa ajustou.
+fn migrate(db: &mut Db) {
+    if db.version < 1 {
+        if !db.agents.iter().any(|a| a.role == Role::Manage || a.id == "gestor") {
+            // Usa o mesmo modelo de quem já planeja ou revisa: é o que a pessoa conectou.
+            let like = [Role::Plan, Role::Review].iter().find_map(|r| db.agents.iter().find(|a| a.role == *r));
+            let new = match like {
+                Some(a) => manager(a.provider, &a.model, &a.effort),
+                None => default_agents().remove(0),
+            };
+            db.agents.insert(0, new);
+        }
+        if db.settings.max_steps == 8 {
+            db.settings.max_steps = Settings::default().max_steps;
+        }
+    }
+    db.version = VERSION;
 }
 
 pub struct Store {
@@ -32,13 +56,14 @@ impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(dir.join("logs")).with_context(|| format!("criando {}", dir.display()))?;
         let file = dir.join("state.json");
-        let mut db = match std::fs::read(&file) {
+        let mut db: Db = match std::fs::read(&file) {
             Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} está corrompido", file.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Db { agents: default_agents(), settings: Settings::default(), projects: vec![], tasks: vec![], next_id: 1 }
+                Db { agents: default_agents(), settings: Settings::default(), projects: vec![], tasks: vec![], next_id: 1, version: VERSION }
             }
             Err(e) => return Err(e).context(format!("lendo {}", file.display())),
         };
+        migrate(&mut db);
         // O que estava rodando morreu junto com o processo anterior. Não reinicia
         // sozinho: a pessoa decide se quer gastar de novo.
         for t in db.tasks.iter_mut().filter(|t| t.status.active()) {
@@ -137,5 +162,24 @@ impl Store {
         self.write(|db| db.tasks.retain(|t| t.id != id));
         let _ = std::fs::remove_dir_all(self.task_dir(id));
         self.send(json!({"type": "deleted", "id": id}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_state_gains_the_manager_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut agents = default_agents();
+        agents.remove(0);
+        agents[0].model = "opencode/x-free".into();
+        std::fs::write(d.path().join("state.json"), json!({"agents": agents}).to_string()).unwrap();
+        let s = Store::open(d.path().into()).unwrap();
+        assert!(s.read(|db| db.agents[0].role == Role::Manage && db.agents[0].model == "opencode/x-free"));
+        s.write(|db| drop(db.agents.remove(0)));
+        let s = Store::open(d.path().into()).unwrap();
+        assert!(s.read(|db| db.agents.iter().all(|a| a.role != Role::Manage)));
     }
 }
