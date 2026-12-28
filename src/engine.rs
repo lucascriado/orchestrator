@@ -74,6 +74,10 @@ impl Engine {
             let mut flow = flow::start(text, t.mode, &agents, last.as_deref())?;
             if flow.review_only {
                 flow.base_tree = t.flow.base_tree.clone();
+            } else if let Some(s) = t.steps.last().filter(|s| s.role == Role::Review && s.status == Status::Done) {
+                // Quem continua precisa saber o que o revisor apontou.
+                let open = flow::verdict(&s.output, &agents, None) != Verdict::Approved;
+                flow.findings = open.then(|| s.output.clone());
             }
             let dir = self.store.attachments_dir(&t.id);
             t.attachments.extend(attachments::claim(&self.store.uploads(), &dir, &t.attachments, images)?);
@@ -187,7 +191,7 @@ impl Engine {
             let (agents, settings) = self.store.read(|db| (db.agents.clone(), db.settings.clone()));
             let mut task = self.store.task(id).context("a tarefa sumiu")?;
             if task.flow.base_tree.is_none() {
-                let base = if task.flow.review_only { snapshot::head(dir).await? } else { snapshot::take(dir).await? };
+                let base = if task.flow.audit { snapshot::head(dir).await? } else { snapshot::take(dir).await? };
                 task.flow.base_tree = Some(base.clone());
                 self.store.update(id, |t| t.flow.base_tree = Some(base));
             }
@@ -201,15 +205,15 @@ impl Engine {
                     let base = flow.base_tree.clone().unwrap_or_default();
                     let seen = flow.reviewed_tree.clone().unwrap_or(base);
                     let Some(reviewer) = flow.reviewer.clone() else { return Ok(End(Status::Done, String::new())) };
-                    if tree == seen {
+                    // Quem começa pela revisão responde ao pedido mesmo sem nada mudado.
+                    let audit = flow.audit && flow.reviewed_tree.is_none();
+                    if tree == seen && !audit {
                         if flow.open_findings && call_manager(&mut flow, &task, None) {
                             self.store.update(id, |t| t.flow = flow);
                             continue;
                         }
                         return Ok(if flow.open_findings {
                             End(Status::Attention, "o revisor pediu correção, mas nenhum arquivo mudou depois disso; veja quem tem razão".into())
-                        } else if flow.review_only {
-                            End(Status::Done, "não há mudanças para revisar".into())
                         } else if flow.reviewed_tree.is_none() {
                             End(Status::Done, "nenhum arquivo mudou, revisão dispensada".into())
                         } else {
@@ -308,11 +312,14 @@ impl Engine {
                     end = Some(End(Status::Failed, format!("@{}: {e}", agent.id)));
                 }
                 Ok(()) if prompt_diff.is_some() => {
+                    let audit = flow.audit && flow.reviewed_tree.is_none();
                     flow.reviewed_tree = tree;
+                    let named = flow::mentions(&flow.request, &agents).into_iter().find(|a| audit && a.role == Role::Execute);
                     let last = task.steps.iter().rev().find(|s| s.role == Role::Execute).map(|s| s.agent.as_str());
+                    let last = named.map(|a| a.id.as_str()).or(last);
                     match flow::verdict(&text, &agents, last) {
                         Verdict::Approved => flow.open_findings = false,
-                        Verdict::Fix(_) if flow.review_only => end = Some(End(Status::Done, "o revisor encontrou pontos a corrigir".into())),
+                        Verdict::Fix(_) if flow.review_only => end = Some(End(Status::Done, "o revisor encontrou pontos a corrigir; responda para mandar corrigir".into())),
                         Verdict::Fix(items) => {
                             flow.open_findings = true;
                             if flow.fix_rounds < settings.max_fix_rounds {
@@ -326,7 +333,7 @@ impl Engine {
                                 ));
                             }
                         }
-                        Verdict::Unclear if flow.review_only => {}
+                        Verdict::Unclear if flow.review_only || audit => {}
                         Verdict::Unclear if call_manager(&mut flow, &task, Some(&text)) => {}
                         Verdict::Unclear => {
                             end = Some(End(Status::Attention, format!("@{} não disse se aprova; leia a resposta e decida", agent.id)))

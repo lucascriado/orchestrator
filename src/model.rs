@@ -158,6 +158,16 @@ pub struct Flow {
     pub reviewer: Option<String>,
     /// A pessoa chamou só o revisor: relatar, sem mandar corrigir.
     pub review_only: bool,
+    /// A rodada começa pelo revisor, que responde ao pedido lendo o código: pode não
+    /// haver nenhuma mudança para olhar.
+    #[serde(default)]
+    pub audit: bool,
+    /// Orientação de quem chamou o revisor.
+    #[serde(default)]
+    pub review_note: Option<String>,
+    /// Pontos que a última revisão deixou abertos, para quem continuar a tarefa.
+    #[serde(default)]
+    pub findings: Option<String>,
     pub fix_rounds: u32,
     pub steps_used: u32,
     /// Delegações entre executores já feitas (cada par só uma vez).
