@@ -61,8 +61,10 @@ Dá para mudar tudo em **Agentes**, inclusive pôr um agente no Codex, com a con
 | gestor   | o gestor escolhe quem participa e desempata |
 
 - `@backend crie a rota e @frontend a tela`: os dois trabalham, nessa ordem.
-- `@revisor olha o que eu fiz`: só revisa o que ainda não foi commitado e não corrige nada.
+- `@revisor confere se a tela atualiza ao mudar a data`: o revisor lê o código, responde e não corrige nada. Responda
+  `pode corrigir` e o executor recebe os pontos. O que ainda não foi commitado também entra na revisão.
 - `@gestor …`: o gestor distribui a tarefa. Se revisor e executor travarem, ele decide, uma vez por rodada.
+- `@gestor revise a tela com o @frontend e o @revisor`: o revisor olha, e o `@frontend` corrige só se houver problema.
 - `@planejador …`: planeja e segue para a execução.
 - Sem `@`, o executor é escolhido pelas palavras-chave de cada agente.
 - Solte, cole ou escolha imagens (PNG, JPG, GIF ou WebP, até 10 MB). Elas entram no texto como `<@anexo1>`, `<@anexo2>`.

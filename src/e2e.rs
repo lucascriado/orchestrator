@@ -313,3 +313,36 @@ async fn codex_resumes_counts_only_new_tokens_and_refuses_api_key() {
     assert_eq!(t.status, Status::Failed);
     assert!(t.steps[0].output.contains("cobra por uso") && !w.dir.path().join("codex.3.args").exists(), "{t:?}");
 }
+
+#[tokio::test]
+async fn reviewer_reads_the_code_when_nothing_changed_and_findings_reach_the_executor() {
+    let w = World::new("echo x >> a.txt", r"[ $N = 1 ] && OUT='CORRIGIR\n@frontend: a.tsx:3, não recarrega' || OUT=APROVADO").await;
+    let t = w.go("@revisor a tela atualiza ao mudar a data?", Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["revisor"]), "{}", t.reason);
+    assert!(t.reason.contains("responda para mandar corrigir"));
+    let first = w.file("opencode.1.in");
+    assert!(first.contains("lendo o código") && !first.contains("<diff>"), "{first}");
+    w.engine.message(&t.id, "@frontend pode corrigir", &[]).unwrap();
+    let t = w.wait(&t.id).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["revisor", "frontend", "revisor"]), "{}", t.reason);
+    assert!(w.file("claude.1.in").contains("a.tsx:3, não recarrega"));
+}
+
+#[tokio::test]
+async fn manager_sends_to_review_and_the_named_executor_fixes() {
+    let request = "@gestor revise se algo na tela não atualiza, vai precisar do @frontend e do @revisor";
+    let w = World::new(
+        "echo x >> a.txt",
+        r"case $N in 1) OUT='@revisor: olhe os filtros';; 2) OUT='CORRIGIR\na.tsx:3 não recarrega';; *) OUT=APROVADO;; esac",
+    )
+    .await;
+    let t = w.go(request, Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["gestor", "revisor", "frontend", "revisor"]), "{}", t.reason);
+    assert!(w.file("opencode.2.in").contains("olhe os filtros"));
+    assert!(w.file("opencode.3.in").contains("+x"));
+
+    // Se está tudo certo, ninguém mexe em nada.
+    let w = World::new("echo x >> a.txt", r"[ $N = 1 ] && OUT='@revisor: olhe' || OUT='APROVADO\ntudo recarrega'").await;
+    let t = w.go(request, Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["gestor", "revisor"]), "{}", t.reason);
+}

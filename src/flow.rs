@@ -155,6 +155,7 @@ pub fn start(text: &str, mode: Mode, agents: &[Agent], resume: Option<&str>) -> 
     if executors.is_empty() && planner.is_none() && named_manager.is_none() && reviewer.is_some() {
         flow.reviewer = reviewer;
         flow.review_only = true;
+        flow.audit = true;
         return Ok(flow);
     }
     if executors.is_empty() {
@@ -194,11 +195,15 @@ pub fn after_manage(flow: &mut Flow, manager: &str, text: &str, agents: &[Agent]
         .filter(|(id, _)| matches!(role(id), Some(Role::Plan | Role::Execute)))
         .map(|(agent, message)| Pending { agent: agent.clone(), from: manager.into(), message: message.clone() })
         .collect();
-    let reviewer = all.iter().find(|(id, _)| role(id) == Some(Role::Review)).map(|(id, _)| id.clone());
+    let (reviewer, note) = all.iter().find(|(id, _)| role(id) == Some(Role::Review)).cloned().unzip();
+    flow.review_note = note.filter(|n| !n.is_empty()).map(|n| format!("Orientação de @{manager}: {n}"));
+    let named = mentions(&flow.request, agents);
     if queue.is_empty() && reviewer.is_some() {
-        // Só revisão: o ponto de partida passa a ser o último commit.
+        // Só revisão: o ponto de partida passa a ser o último commit. Se a pessoa
+        // também citou um executor, ele corrige o que o revisor achar.
         flow.queue.clear();
-        flow.review_only = true;
+        flow.audit = true;
+        flow.review_only = !named.iter().any(|a| a.role == Role::Execute);
         flow.base_tree = None;
     } else if !queue.is_empty() {
         // O plano vem antes, em qualquer ordem que ele tenha escrito.
@@ -209,7 +214,7 @@ pub fn after_manage(flow: &mut Flow, manager: &str, text: &str, agents: &[Agent]
         }
         flow.queue = queue.into();
     }
-    let asked = mentions(&flow.request, agents).iter().any(|a| a.role == Role::Review);
+    let asked = named.iter().any(|a| a.role == Role::Review);
     let skip = text.lines().any(|l| keyword(l).starts_with("SEM REVIS"));
     if reviewer.is_some() {
         flow.reviewer = reviewer;
@@ -366,7 +371,9 @@ pub fn manage_prompt(c: &PromptCtx) -> String {
          - Chame um planejador apenas se a tarefa for grande ou ambígua.\n\
          - A revisão acontece sozinha depois da execução. Para mudança trivial, sem lógica (texto, cor, \
          espaçamento), acrescente a linha SEM REVISÃO.\n\
-         - Se pediram só uma revisão, chame apenas o revisor.",
+         - Se pediram para verificar, validar ou revisar algo que já existe, chame apenas o revisor: ele lê o \
+         código e responde. O que ele achar errado vai para o executor citado na tarefa, se houver.\n\
+         - Agentes citados na tarefa têm preferência.",
         head(c),
         c.flow.request,
         list(Role::Execute),
@@ -425,6 +432,9 @@ pub fn execute_prompt(c: &PromptCtx, p: &Pending) -> String {
         if let Some(plan) = &c.flow.plan {
             s += &format!("\n<plano>\n{}\n</plano>\n", clip(plan, 6000));
         }
+        if let Some(f) = &c.flow.findings {
+            s += &format!("\nO revisor deixou estes pontos na tarefa:\n<revisao>\n{}\n</revisao>\n", clip(f, 6000));
+        }
         if !p.message.is_empty() {
             s += &format!("\nSua parte, passada por @{}:\n{}\n", p.from, p.message);
         } else if c.flow.queue.iter().any(|q| q.agent != c.agent.id) || !c.done.is_empty() {
@@ -470,8 +480,31 @@ pub fn review_prompt(c: &PromptCtx, diff: &str, second_pass: bool) -> String {
     } else {
         "Revise o diff abaixo. Ele já contém todas as mudanças: abra outro arquivo só se precisar confirmar uma suspeita concreta."
     };
+    let note = c.flow.review_note.as_ref().map(|n| format!("\n\n{n}")).unwrap_or_default();
+    if c.flow.audit && !second_pass {
+        let changes = if diff.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nO que ainda não foi commitado, caso o pedido seja sobre isso:\n<diff>\n{}\n</diff>",
+                clip(diff, 80_000)
+            )
+        };
+        return format!(
+            "{}Atenda ao pedido de revisão abaixo lendo o código do projeto. Você não edita nada. Vá direto aos \
+             arquivos do assunto e siga só o que for preciso para ter certeza.\n\n\
+             <tarefa>\n{}\n</tarefa>{note}{changes}\n\n\
+             Aponte problemas reais, confirmados no código. Estilo e preferências ficam de fora.\n\n\
+             Formato da resposta, obrigatório:\n\
+             - Primeira linha: APROVADO (está certo) ou CORRIGIR (há problema).\n\
+             - Se APROVADO, até 5 linhas com o que você conferiu e a resposta ao que foi perguntado.\n\
+             - Se CORRIGIR, uma linha por problema: `@agente: arquivo:linha, o problema e o que fazer`. Agentes: {executors}.",
+            head(c),
+            c.flow.request,
+        );
+    }
     format!(
-        "{}{scope}\n\n<tarefa>\n{}\n</tarefa>\n\n<feito>\n{}\n</feito>\n\n<diff>\n{}\n</diff>\n\n\
+        "{}{scope}{note}\n\n<tarefa>\n{}\n</tarefa>\n\n<feito>\n{}\n</feito>\n\n<diff>\n{}\n</diff>\n\n\
          Só bloqueie por: bug real, falha de segurança, perda de dados ou requisito da tarefa não atendido. \
          Estilo, nomes, preferências e melhorias opcionais não bloqueiam.\n\n\
          Formato da resposta, obrigatório:\n\
@@ -601,7 +634,12 @@ mod tests {
         assert_eq!(ids(&run("@backend: rota\n@planejador: divida").queue), ["planejador", "backend"]);
         assert_eq!(ids(&run("@planejador: divida").queue), ["planejador", "backend"]);
         let f = run("@revisor: olhe");
-        assert!(f.review_only && f.queue.is_empty());
+        assert!(f.review_only && f.audit && f.queue.is_empty());
+        assert_eq!(f.review_note.as_deref(), Some("Orientação de @gestor: olhe"));
+        // Citou também um executor: ele corrige o que o revisor achar.
+        let mut f = start("@gestor veja a tela, use @frontend e @revisor", Mode::Padrao, &a, None).unwrap();
+        after_manage(&mut f, "gestor", "@revisor: olhe", &a);
+        assert!(f.audit && !f.review_only && f.queue.is_empty());
     }
 
     #[test]
