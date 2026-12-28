@@ -168,6 +168,9 @@ pub struct Task {
     pub text: String,
     pub project_id: String,
     pub mode: Mode,
+    /// Branch em que os agentes trabalharam por último.
+    #[serde(default)]
+    pub branch: String,
     pub status: Status,
     /// Por que parou, quando não foi um término normal.
     #[serde(default)]

@@ -3,6 +3,7 @@ mod api;
 mod engine;
 mod flow;
 mod model;
+mod projects;
 mod runner;
 mod snapshot;
 mod store;

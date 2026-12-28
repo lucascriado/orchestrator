@@ -232,3 +232,23 @@ async fn projects_respect_the_chosen_folder() {
     assert!(add(plain.path().into(), false).await.is_err());
     assert!(add(plain.path().into(), true).await.is_ok());
 }
+
+#[tokio::test]
+async fn repository_is_locked_while_an_agent_works() {
+    use axum::extract::{Path as P, State};
+    let w = World::new("sleep 1; echo x > a.txt", "OUT=APROVADO").await;
+    let t = w.engine.create("crie a api", &w.project, Mode::Rapido).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let switch = || {
+        let b = serde_json::from_str(r#"{"name":"outra","kind":"new"}"#).unwrap();
+        crate::projects::switch(State(w.engine.clone()), P(w.project.clone()), axum::Json(b))
+    };
+    assert!(switch().await.is_err());
+    let first = w.wait(&t.id).await.branch;
+    assert!(!first.is_empty());
+    assert_eq!(switch().await.ok().unwrap().0.branch, "outra");
+    assert_eq!(w.go("mais", Mode::Rapido).await.branch, "outra");
+    // Remover o projeto leva o histórico, mas não os arquivos.
+    assert!(crate::projects::remove(State(w.engine.clone()), P(w.project.clone())).await.is_ok());
+    assert!(w.engine.store.task(&t.id).is_none() && w.dir.path().join("repo/a.txt").exists());
+}
