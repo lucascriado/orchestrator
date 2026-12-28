@@ -56,7 +56,7 @@ impl World {
         }
     }
     async fn go(&self, text: &str, mode: Mode) -> Task {
-        let t = self.engine.create(text, &self.project, mode).unwrap();
+        let t = self.engine.create(text, &self.project, mode, &[]).unwrap();
         self.wait(&t.id).await
     }
     fn file(&self, name: &str) -> String {
@@ -105,7 +105,7 @@ async fn stubborn_reviewer_cannot_loop() {
     let t = w.go("crie a api", Mode::Padrao).await;
     assert_eq!((t.status, t.steps.len()), (Status::Attention, 4), "{}", t.reason);
     // A pessoa responde sem menção: volta para o último executor.
-    w.engine.message(&t.id, "ignore o revisor e termine").unwrap();
+    w.engine.message(&t.id, "ignore o revisor e termine", &[]).unwrap();
     let t = w.wait(&t.id).await;
     assert_eq!(t.steps[4].agent, "backend");
 }
@@ -142,7 +142,7 @@ async fn failure_keeps_the_step_for_retry() {
 #[tokio::test]
 async fn cancel_kills_the_whole_process_tree() {
     let w = World::new("(sleep 2; touch ../vivo) & sleep 60", "").await;
-    let t = w.engine.create("crie a api", &w.project, Mode::Rapido).unwrap();
+    let t = w.engine.create("crie a api", &w.project, Mode::Rapido, &[]).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     w.engine.cancel(&t.id);
     assert_eq!(w.wait(&t.id).await.status, Status::Cancelled);
@@ -223,7 +223,7 @@ async fn projects_respect_the_chosen_folder() {
     };
     let p = add(sub.join(""), false).await.ok().unwrap();
     assert_eq!(p.path, sub.to_str().unwrap());
-    let t = w.engine.create("crie a api", &p.id, Mode::Padrao).unwrap();
+    let t = w.engine.create("crie a api", &p.id, Mode::Padrao, &[]).unwrap();
     assert_eq!(w.wait(&t.id).await.status, Status::Done);
     assert!(sub.join("novo.txt").exists() && w.engine.store.diff(&t.id).contains("sub/novo.txt"));
     // Uma pasta que só reúne projetos não vira repositório.
@@ -237,7 +237,7 @@ async fn projects_respect_the_chosen_folder() {
 async fn repository_is_locked_while_an_agent_works() {
     use axum::extract::{Path as P, State};
     let w = World::new("sleep 1; echo x > a.txt", "OUT=APROVADO").await;
-    let t = w.engine.create("crie a api", &w.project, Mode::Rapido).unwrap();
+    let t = w.engine.create("crie a api", &w.project, Mode::Rapido, &[]).unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     let switch = || {
         let b = serde_json::from_str(r#"{"name":"outra","kind":"new"}"#).unwrap();
@@ -251,4 +251,26 @@ async fn repository_is_locked_while_an_agent_works() {
     // Remover o projeto leva o histórico, mas não os arquivos.
     assert!(crate::projects::remove(State(w.engine.clone()), P(w.project.clone())).await.is_ok());
     assert!(w.engine.store.task(&t.id).is_none() && w.dir.path().join("repo/a.txt").exists());
+}
+
+#[tokio::test]
+async fn images_reach_both_clis_once_per_session() {
+    let w = World::new("echo linha$N >> a.txt", r"if [ $N = 1 ]; then OUT='CORRIGIR\n@backend: falta algo'; else OUT=APROVADO; fi").await;
+    let send = |n: &str| crate::attachments::upload(&w.engine.store.uploads(), n, b"\x89PNG").unwrap();
+    let new = |token: &str, id: String| crate::attachments::NewAttachment { token: token.into(), id };
+    let t = w.engine.create("crie a api <@anexo1>", &w.project, Mode::Padrao, &[new("anexo1", send("u1"))]).unwrap();
+    let t = w.wait(&t.id).await;
+    assert_eq!((t.status, t.steps.len()), (Status::Done, 4), "{}", t.reason);
+    let file = w.engine.store.attachments_dir(&t.id).join("anexo1.png");
+    let file = file.to_str().unwrap();
+    assert!(w.file("claude.1.in").contains(file) && w.file("claude.1.args").contains("--add-dir"));
+    assert!(w.file("opencode.1.args").contains(&format!("-f {file}")));
+    // A correção e a segunda revisão continuam a mesma sessão: sem reenviar.
+    assert!(!w.file("claude.2.in").contains(file) && !w.file("opencode.2.args").contains(file));
+
+    assert!(w.engine.message(&t.id, "e <@anexo1>", &[new("anexo1", send("u2"))]).is_err());
+    w.engine.message(&t.id, "agora <@anexo2>", &[new("anexo2", send("u3"))]).unwrap();
+    let t = w.wait(&t.id).await;
+    assert!(w.file("claude.3.in").contains("anexo2.png") && !w.file("claude.3.in").contains("anexo1.png"));
+    assert_eq!(t.attachments.len(), 2);
 }

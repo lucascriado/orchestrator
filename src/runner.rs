@@ -70,13 +70,17 @@ fn opencode_permission(agent: &Agent) -> Value {
            "todowrite": "allow", "webfetch": "allow", "bash": bash})
 }
 
-fn command(bins: &Bins, agent: &Agent, session: Option<&str>, dir: &Path) -> Command {
+fn command(bins: &Bins, agent: &Agent, session: Option<&str>, dir: &Path, images: &[PathBuf]) -> Command {
     let mut c = Command::new(bins.get(agent.provider));
     match agent.provider {
         Provider::Claude => {
             c.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
             // MCPs atrasam a partida e enchem o contexto de ferramentas.
             c.arg("--strict-mcp-config");
+            // Libera a leitura das imagens, que ficam fora do projeto.
+            if let Some(d) = images.first().and_then(|i| i.parent()) {
+                c.arg("--add-dir").arg(d);
+            }
             c.args(["--model", &agent.model]);
             if !agent.effort.is_empty() {
                 c.args(["--effort", &agent.effort]);
@@ -108,6 +112,9 @@ fn command(bins: &Bins, agent: &Agent, session: Option<&str>, dir: &Path) -> Com
             }
             if let Some(s) = session {
                 c.args(["-s", s]);
+            }
+            for i in images {
+                c.arg("-f").arg(i);
             }
             c.env("OPENCODE_PERMISSION", opencode_permission(agent).to_string());
             c.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
@@ -361,13 +368,14 @@ pub async fn run(
     session: Option<&str>,
     dir: &Path,
     prompt: String,
+    images: &[PathBuf],
     limits: Limits,
     cancel: &CancellationToken,
     mut emit: impl FnMut(&str),
 ) -> Outcome {
     let mut p = Parser::default();
     let fail = |e: String| Outcome { text: String::new(), session: None, tokens: Tokens::default(), result: Err(Failure::Error(e)) };
-    let mut child = match command(bins, agent, session, dir).spawn() {
+    let mut child = match command(bins, agent, session, dir, images).spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return fail(format!("CLI não encontrada: {}. Veja a aba contas.", bins.get(agent.provider).display()))

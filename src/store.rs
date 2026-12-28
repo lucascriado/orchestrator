@@ -54,6 +54,10 @@ pub struct Store {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
+        // As CLIs rodam em outra pasta: os caminhos dos anexos precisam ser completos.
+        let dir = std::path::absolute(dir)?;
+        // Imagens enviadas que nunca viraram tarefa.
+        let _ = std::fs::remove_dir_all(dir.join("uploads"));
         std::fs::create_dir_all(dir.join("logs")).with_context(|| format!("criando {}", dir.display()))?;
         let file = dir.join("state.json");
         let mut db: Db = match std::fs::read(&file) {
@@ -122,6 +126,14 @@ impl Store {
 
     pub fn send(&self, v: serde_json::Value) {
         let _ = self.events.send(v.to_string());
+    }
+
+    pub fn uploads(&self) -> PathBuf {
+        self.dir.join("uploads")
+    }
+
+    pub fn attachments_dir(&self, task: &str) -> PathBuf {
+        self.task_dir(task).join("anexos")
     }
 
     fn task_dir(&self, task: &str) -> PathBuf {

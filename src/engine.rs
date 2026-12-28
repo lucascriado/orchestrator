@@ -1,4 +1,5 @@
 //! Leva uma tarefa do começo ao fim, um agente por vez, sempre com fim garantido.
+use crate::attachments::{self, NewAttachment};
 use crate::flow::{self, PromptCtx, Ruling, Verdict};
 use crate::model::*;
 use crate::runner::{self, Bins, Failure, Limits};
@@ -27,7 +28,7 @@ impl Engine {
         Arc::new(Self { store, bins, locks: Default::default(), running: Default::default() })
     }
 
-    pub fn create(self: &Arc<Self>, text: &str, project_id: &str, mode: Mode) -> Result<Task, String> {
+    pub fn create(self: &Arc<Self>, text: &str, project_id: &str, mode: Mode, images: &[NewAttachment]) -> Result<Task, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("escreva o que precisa ser feito".into());
@@ -36,8 +37,10 @@ impl Engine {
             db.projects.iter().any(|p| p.id == project_id).then(|| db.agents.clone()).ok_or("projeto não encontrado")
         })?;
         let flow = flow::start(text, mode, &agents, None)?;
+        let id = self.store.new_id("t");
+        let attachments = attachments::claim(&self.store.uploads(), &self.store.attachments_dir(&id), &[], images)?;
         let task = Task {
-            id: self.store.new_id("t"),
+            id,
             text: text.into(),
             project_id: project_id.into(),
             mode,
@@ -49,6 +52,7 @@ impl Engine {
             steps: vec![],
             sessions: Default::default(),
             flow,
+            attachments,
         };
         self.store.write(|db| db.tasks.push(task.clone()));
         self.store.update(&task.id, |_| ());
@@ -57,7 +61,7 @@ impl Engine {
     }
 
     /// Continua uma tarefa parada com uma nova mensagem da pessoa.
-    pub fn message(self: &Arc<Self>, id: &str, text: &str) -> Result<(), String> {
+    pub fn message(self: &Arc<Self>, id: &str, text: &str, images: &[NewAttachment]) -> Result<(), String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("escreva a mensagem".into());
@@ -69,6 +73,8 @@ impl Engine {
             if flow.review_only {
                 flow.base_tree = t.flow.base_tree.clone();
             }
+            let dir = self.store.attachments_dir(&t.id);
+            t.attachments.extend(attachments::claim(&self.store.uploads(), &dir, &t.attachments, images)?);
             t.flow = flow;
             Ok(())
         })
@@ -229,6 +235,17 @@ impl Engine {
                 None => flow::execute_prompt(&ctx, &pending),
             };
 
+            // Quem já trabalhou nesta rodada, na mesma sessão, já recebeu as imagens.
+            let seen = session.is_some() && task.steps[first_step..].iter().any(|s| s.agent == agent.id);
+            let images: Vec<_> = task
+                .attachments
+                .iter()
+                .filter(|a| !seen && flow.request.contains(&format!("<@{}>", a.token)))
+                .map(|a| (a.token.clone(), self.store.attachments_dir(id).join(&a.file)))
+                .collect();
+            let prompt = prompt + &flow::images_note(agent.provider, &images);
+            let images: Vec<PathBuf> = images.into_iter().map(|(_, p)| p).collect();
+
             let started = now();
             let n = self
                 .store
@@ -256,7 +273,7 @@ impl Engine {
                 total: Duration::from_secs(settings.step_timeout_secs),
                 idle: Duration::from_secs(settings.idle_timeout_secs),
             };
-            let out = runner::run(&self.bins, agent, session, dir, prompt, limits, cancel, |s| {
+            let out = runner::run(&self.bins, agent, session, dir, prompt, &images, limits, cancel, |s| {
                 self.store.term(id, &agent.id, s)
             })
             .await;

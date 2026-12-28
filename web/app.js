@@ -126,6 +126,100 @@ function mentionBox(attrs, onSubmit) {
   return { ta, box };
 }
 
+/* ── campo com imagens ── */
+const TOKEN = /<@(anexo[1-9]\d*)>/g;
+const tokensIn = (text) => [...text.matchAll(TOKEN)].map((m) => m[1]);
+/** O campo que recebe o que for solto em qualquer lugar da página. */
+let dropTo = null;
+
+/**
+ * mentionBox que aceita imagens soltas, coladas ou escolhidas. Cada uma entra no
+ * texto como <@anexoN>; apagar do texto tira o anexo.
+ * `state` = { text, files } sobrevive à troca de tela; `used` diz o último número já gasto.
+ */
+function composer(attrs, onSubmit, state, used = () => 0) {
+  const { ta, box } = mentionBox({ ...attrs, value: state.text }, onSubmit);
+  const strip = h("div", { class: "strip" });
+  const input = h("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: true, hidden: true });
+  const button = h("button", { type: "button", onclick: () => input.click() }, "Anexar imagem");
+
+  function sync() {
+    state.text = ta.value;
+    const now = new Set(tokensIn(ta.value));
+    // Quem saiu do texto fica guardado, para o desfazer (Ctrl+Z) funcionar.
+    const live = state.files.filter((f) => now.has(f.token));
+    strip.hidden = !live.length;
+    strip.replaceChildren(...live.map((f) => h("figure", { class: f.id ? "" : "sending" },
+      h("img", { src: f.url, alt: f.name }), h("figcaption", {}, f.token),
+      h("button", { type: "button", class: "x", "aria-label": "Tirar " + f.token, onclick: () => remove(f) }, "×"))));
+  }
+  function remove(f) {
+    ta.value = ta.value.replace(new RegExp(` ?<@${f.token}>`, "g"), "").trimStart();
+    sync();
+  }
+  function add(list) {
+    if (ta.disabled) return toast("Aguarde ou pare a tarefa para anexar.");
+    const images = [...list].filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
+    if (images.length < list.length) toast("Só dá para anexar imagens PNG, JPG, GIF ou WebP.");
+    for (const file of images) {
+      if (file.size > 10 * 1024 * 1024) { toast(`${file.name} passa de 10 MB.`); continue; }
+      const n = Math.max(used(), ...state.files.map((f) => Number(f.token.slice(5)))) + 1;
+      const f = { token: "anexo" + n, name: file.name, url: URL.createObjectURL(file), id: null };
+      state.files.push(f);
+      const at = ta.selectionStart;
+      const gap = at && !/\s/.test(ta.value[at - 1]) ? " " : "";
+      ta.setRangeText(`${gap}<@${f.token}> `, at, ta.selectionEnd, "end");
+      f.sent = fetch("/api/uploads", { method: "POST", body: file }).then(async (r) => {
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? "não consegui enviar a imagem");
+        f.id = (await r.json()).id;
+      }).catch((e) => { toast(e.message); remove(f); }).finally(sync);
+    }
+    if (images.length) ta.focus();
+    sync();
+  }
+  input.addEventListener("change", () => { add(input.files); input.value = ""; });
+  ta.addEventListener("input", sync);
+  ta.addEventListener("paste", (e) => {
+    // Copiar do Excel ou do Word traz texto e imagem: aí vale o texto.
+    if (!e.clipboardData.files.length || e.clipboardData.types.includes("text/plain")) return;
+    e.preventDefault();
+    add(e.clipboardData.files);
+  });
+  const target = dropTo = { add, ta };
+  sync();
+  return {
+    ta, box, strip, button, input, sync,
+    /** Espera os envios e devolve o corpo do pedido. */
+    async body() {
+      await Promise.all(state.files.map((f) => f.sent));
+      const now = new Set(tokensIn(ta.value));
+      return { text: ta.value, attachments: state.files.filter((f) => f.id && now.has(f.token)).map(({ token, id }) => ({ token, id })) };
+    },
+    clear() {
+      state.files.forEach((f) => URL.revokeObjectURL(f.url));
+      state.files = [];
+      ta.value = "";
+      sync();
+    },
+    close() { if (dropTo === target) dropTo = null; },
+  };
+}
+const hasFiles = (e) => e.dataTransfer?.types.includes("Files");
+// Sem isto, soltar uma imagem fora do campo faria o navegador abrir o arquivo.
+addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dropTo?.ta.classList.add("drop");
+});
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) dropTo?.ta.classList.remove("drop"); });
+addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dropTo?.ta.classList.remove("drop");
+  if (dropTo) dropTo.add(e.dataTransfer.files);
+  else toast("Abra um projeto ou uma tarefa para anexar imagens.");
+});
+
 /* ── projetos ── */
 const addProject = () => pickFolder((p) => { location.hash = "#/p/" + p.id; });
 
@@ -138,7 +232,7 @@ function home() {
     h("button", { class: "primary", onclick: addProject }, "Escolher pasta"));
 }
 
-const drafts = new Map(); // projeto → texto ainda não enviado
+const drafts = new Map(); // projeto → texto e imagens ainda não enviados
 
 function projectView(id, tab) {
   const get = () => S.projects.find((p) => p.id === id);
@@ -253,6 +347,7 @@ function projectView(id, tab) {
 
   /* alterações */
   const body = h("div");
+  let field = null;
   const diff = h("div");
   let shown = null;
   async function loadChanges() {
@@ -279,19 +374,19 @@ function projectView(id, tab) {
     body.append(commitBox, diff);
   } else {
     const submit = act(async () => {
-      const t = await (await api("POST", "/tasks", { text: ta.value, project_id: id, mode: mode.value })).json();
+      const t = await (await api("POST", "/tasks", { ...(await field.body()), project_id: id, mode: mode.value })).json();
       localStorage.mode = mode.value;
-      drafts.delete(id);
+      field.clear();
       location.hash = "#/t/" + t.id;
     });
-    const { ta, box } = mentionBox({ rows: 5, value: drafts.get(id) ?? "", placeholder: "O que precisa ser feito? Use @ para escolher os agentes.", "aria-label": "Nova tarefa" }, submit);
-    ta.addEventListener("input", () => drafts.set(id, ta.value));
+    if (!drafts.has(id)) drafts.set(id, { text: "", files: [] });
+    field = composer({ rows: 5, placeholder: "O que precisa ser feito? Use @ para escolher os agentes e solte ou cole imagens aqui.", "aria-label": "Nova tarefa" }, submit, drafts.get(id));
     const mode = h("select", { "aria-label": "Fluxo" }, Object.entries(MODES).map(([k, v]) => h("option", { value: k }, v)));
     if (MODES[localStorage.mode]) mode.value = localStorage.mode;
-    body.append(h("div", { class: "composer" }, ta, box,
-      h("div", { class: "row" }, mode, h("span", { class: "grow" }), h("button", { class: "primary", onclick: submit }, "Executar"))),
+    body.append(h("div", { class: "composer" }, field.ta, field.box, field.strip, field.input,
+      h("div", { class: "row" }, mode, field.button, h("span", { class: "grow" }), h("button", { class: "primary", onclick: submit }, "Executar"))),
       h("p", { class: "weak small", style: "margin-top:16px" }, "Sem menção, o executor é escolhido pelas palavras-chave de cada agente."));
-    setTimeout(() => ta.focus());
+    setTimeout(() => field.ta.focus());
   }
 
   const statuses = () => S.tasks.filter((t) => t.project_id === id).map((t) => t.id + active(t)).join();
@@ -306,7 +401,7 @@ function projectView(id, tab) {
       if (now !== was) refresh();
       was = now;
     },
-    close: () => removeEventListener("focus", refresh),
+    close() { removeEventListener("focus", refresh); field?.close(); },
   };
   refresh();
   return h("div", { class: changes ? "page wide" : "page" }, title,
@@ -423,16 +518,19 @@ function taskView(id) {
   const body = h("div", { class: "panes" });
   const diffEl = h("div", { class: "taskdiff", hidden: true });
   const panes = new Map();
+  const images = h("div", { class: "strip" });
   let showDiff = false;
 
   const send = act(async () => {
-    await api("POST", `/tasks/${id}/message`, { text: ta.value });
-    ta.value = "";
+    await api("POST", `/tasks/${id}/message`, await field.body());
+    field.clear();
     if (showDiff) toggleDiff();
   });
-  const { ta, box } = mentionBox({ "aria-label": "Mensagem" }, () => !btn.disabled && send());
+  const spent = () => Math.max(0, ...(get()?.attachments ?? []).map((a) => Number(a.token.slice(5))));
+  const field = composer({ "aria-label": "Mensagem" }, () => !btn.disabled && send(), { text: "", files: [] }, spent);
+  const { ta } = field;
   const btn = h("button", { class: "primary", onclick: send }, "Enviar");
-  const reply = h("div", { class: "reply composer" }, box, h("div", { class: "row" }, h("div", { class: "grow" }, ta), btn));
+  const reply = h("div", { class: "reply composer" }, field.box, field.strip, field.input, h("div", { class: "row" }, h("div", { class: "grow" }, ta), field.button, btn));
 
   async function loadDiff() {
     let text;
@@ -493,10 +591,18 @@ function taskView(id) {
       const model = S.agents.find((a) => a.id === p.agent)?.model ?? "";
       p.info.textContent = [model, tok[1] ? `${kilo(tok[0])} ↑ ${kilo(tok[1])} ↓` : "", secs(last)].filter(Boolean).join(" · ");
     }
+    // Só remonta quando chega imagem nova: o cabeçalho é refeito a cada segundo.
+    if (images.childElementCount !== t.attachments.length) {
+      images.replaceChildren(...t.attachments.map((a) => {
+        const src = `/api/tasks/${id}/attachments/${a.token}`;
+        return h("a", { href: src, target: "_blank" }, h("figure", {}, h("img", { src, alt: a.token }), h("figcaption", {}, a.token)));
+      }));
+    }
     const trail = t.steps.flatMap((s, i) => [i ? h("i", {}, "→") : null,
       h("span", { class: "s-" + s.status, title: STATUS[s.status] }, `@${s.agent} ${secs(s)}`)]);
     head.replaceChildren(
       h("div", { class: "title" }, t.text),
+      t.attachments.length > 0 && images,
       h("div", { class: "row" },
         h("b", { class: "s-" + t.status }, STATUS[t.status]),
         h("div", { class: "trail grow" }, trail),
@@ -508,7 +614,7 @@ function taskView(id) {
           if (confirm("Apagar a tarefa e o histórico dela? Os arquivos do projeto não mudam.")) await api("DELETE", `/tasks/${id}`);
         }) }, "Apagar")),
       t.reason && h("div", { class: "note", style: t.status === "failed" ? "border-color:var(--bad)" : t.status === "done" ? "border-color:var(--ok)" : "" }, t.reason));
-    btn.disabled = active(t);
+    btn.disabled = field.button.disabled = active(t);
     ta.disabled = active(t);
     ta.placeholder = active(t) ? "Aguarde ou pare a tarefa para responder." : "Continue a tarefa. Sem @, vai para o último executor.";
   }
@@ -526,7 +632,7 @@ function taskView(id) {
     },
     term: (e) => e.task === id && panes.has(e.agent) && write(panes.get(e.agent), e),
     resync: () => panes.forEach(loadPane),
-    close() { clearInterval(clock); panes.forEach((p) => p.close()); },
+    close() { clearInterval(clock); field.close(); panes.forEach((p) => p.close()); },
   };
 }
 
@@ -740,7 +846,7 @@ function chrome() {
   const row = (t) => {
     const cur = active(t) && t.steps.at(-1);
     return h("a", { class: "sub", href: "#/t/" + t.id, "aria-current": page === "t" && t.id === id && "page" },
-      h("span", { class: "t" }, t.text),
+      h("span", { class: "t" }, t.text.replace(TOKEN, "").trim() || "imagem"),
       h("small", {}, h("span", { class: "s-" + t.status }, STATUS[t.status]), cur ? ` · @${cur.agent}` : t.branch ? ` · ${t.branch}` : ""));
   };
   const lost = S.tasks.filter((t) => !S.projects.some((p) => p.id === t.project_id));
