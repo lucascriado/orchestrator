@@ -322,10 +322,16 @@ async fn put_agents(State(e): App, Json(mut agents): Json<Vec<Agent>>) -> Res<St
             return Err(format!("modelo ou esforço inválido em @{}", a.id).into());
         }
     }
-    if let Some(a) = agents.iter().find(|a| (a.provider == Provider::Opencode) != a.model.contains('/')) {
+    let wrong = |a: &&Agent| match a.provider {
+        Provider::Opencode => !a.model.contains('/'),
+        Provider::Claude => a.model.contains('/') || a.model.starts_with("gpt-"),
+        Provider::Codex => a.model.contains('/') || a.model.starts_with("claude"),
+    };
+    if let Some(a) = agents.iter().find(wrong) {
         return Err(match a.provider {
             Provider::Opencode => format!("@{}: no OpenCode o modelo tem a forma provedor/modelo", a.id),
-            Provider::Claude => format!("@{}: {} é um modelo do OpenCode, não do Claude Code", a.id, a.model),
+            Provider::Claude => format!("@{}: {} não é um modelo do Claude Code", a.id, a.model),
+            Provider::Codex => format!("@{}: {} não é um modelo do Codex", a.id, a.model),
         }
         .into());
     }
@@ -371,17 +377,18 @@ struct UsageQuery {
 
 async fn usage(State(e): App, Query(q): Query<UsageQuery>) -> Json<serde_json::Value> {
     let get = |p| e.limits.get(&e.bins, p, q.force);
-    let (claude, opencode) = tokio::join!(get(Provider::Claude), get(Provider::Opencode));
-    Json(json!({"claude": claude, "opencode": opencode, "spent": e.store.read(|db| db.spent.clone())}))
+    let (claude, opencode, codex) = tokio::join!(get(Provider::Claude), get(Provider::Opencode), get(Provider::Codex));
+    Json(json!({"claude": claude, "opencode": opencode, "codex": codex, "spent": e.store.read(|db| db.spent.clone())}))
 }
 
 async fn get_accounts(State(e): App) -> Json<serde_json::Value> {
-    let (claude, opencode) = tokio::join!(accounts::claude(&e.bins), accounts::opencode(&e.bins));
-    Json(json!({"claude": claude, "opencode": opencode}))
+    let (claude, opencode, codex) = tokio::join!(accounts::claude(&e.bins), accounts::opencode(&e.bins), accounts::codex(&e.bins));
+    Json(json!({"claude": claude, "opencode": opencode, "codex": codex}))
 }
 
-async fn models(State(e): App) -> Json<Vec<String>> {
-    Json(accounts::opencode_models(&e.bins).await)
+async fn models(State(e): App) -> Json<serde_json::Value> {
+    let (opencode, codex) = tokio::join!(accounts::opencode_models(&e.bins), accounts::codex_models(&e.bins));
+    Json(json!({"opencode": opencode, "codex": codex}))
 }
 
 async fn events(State(e): App, ws: WebSocketUpgrade) -> Response {

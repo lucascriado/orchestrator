@@ -2,19 +2,20 @@
 
 Orquestra agentes de código no seu computador, via localhost. Você cria uma tarefa e ela já começa:
 um agente executa, outro revisa, e eles se chamam por `@menção`. Tudo roda pelas CLIs do
-[Claude Code](https://code.claude.com/docs) e do [OpenCode](https://opencode.ai/docs/), com as suas assinaturas.
+[Claude Code](https://code.claude.com/docs), do [OpenCode](https://opencode.ai/docs/) e do
+[Codex](https://developers.openai.com/codex/cli) (ChatGPT), com as suas assinaturas.
 
 ## Usar
 
-Precisa de Rust, git e das duas CLIs:
+Precisa de Rust, git e das CLIs que você for usar:
 
 ```sh
-npm install -g @anthropic-ai/claude-code opencode-ai
+npm install -g @anthropic-ai/claude-code opencode-ai @openai/codex
 cargo install --path .
 cd ~/projetos/meu-app && orchestrator
 ```
 
-Abre em http://localhost:4700. Cada pasta é um projeto. Entre em **Contas**, conecte as duas e crie a primeira tarefa.
+Abre em http://localhost:4700. Cada pasta é um projeto. Entre em **Contas**, conecte as suas e crie a primeira tarefa.
 `orchestrator --help` mostra as opções.
 
 ## Projetos
@@ -29,10 +30,11 @@ commitadas, fazer commit e trocar, criar ou buscar branches. O nome só muda aqu
 ## Uso
 
 A aba **Uso** mostra quanto das assinaturas já foi gasto e quando renova, e o topo da página traz a janela mais apertada
-de cada uma: 5 horas e semana no Claude; 5 horas, semana e mês no OpenCode Go. Embaixo, os tokens que o orchestrator
+de cada uma: 5 horas e semana no Claude; 5 horas, semana e mês no OpenCode Go;
+os que o seu plano tiver no ChatGPT. Embaixo, os tokens que o orchestrator
 gastou hoje, em 7 e em 30 dias, por modelo.
 
-- Consultar não gasta tokens. No Claude, quem responde é a própria CLI.
+- Consultar não gasta tokens. No Claude e no ChatGPT, quem responde é a própria CLI.
 - No OpenCode Go, a chave é lida do arquivo de login da CLI e enviada só para `opencode.ai`.
 
 ## Agentes padrão
@@ -45,7 +47,7 @@ gastou hoje, em 7 e em 30 dias, por modelo.
 | `@frontend`   | executa | Claude Code | `claude-opus-5-6`                 |
 | `@revisor`    | revisa  | OpenCode    | `opencode-go/deepseek-v4.1-flash` |
 
-Dá para mudar tudo em **Agentes**. No Go, os modelos DeepSeek só funcionam depois de liberar a região
+Dá para mudar tudo em **Agentes**, inclusive pôr um agente no Codex, com a conta do ChatGPT. No Go, os modelos DeepSeek só funcionam depois de liberar a região
 **Global** em *Settings › Privacy* no console do OpenCode. Sem assinatura Go, use
 `opencode/deepseek-v4.1-flash-free`.
 
@@ -85,15 +87,15 @@ Os limites ficam em **Ajustes**.
 
 ## Custo
 
-`ANTHROPIC_API_KEY` e `ANTHROPIC_AUTH_TOKEN` são retiradas do ambiente dos agentes, para o Claude Code usar a
-assinatura. A tela de agentes avisa quando um modelo do OpenCode pode ser cobrado por uso. No console do OpenCode,
+Chaves de API da Anthropic e da OpenAI são retiradas do ambiente dos agentes, para valer a assinatura. Se o Codex
+estiver logado com chave de API, que cobra por uso, o agente nem começa. A tela de agentes avisa quando um modelo do OpenCode pode ser cobrado por uso. No console do OpenCode,
 deixe **Use balance** desligado para o Go não gastar saldo ao passar do limite.
 
 ## Segurança
 
 - O servidor só escuta em `127.0.0.1` e recusa requisições vindas de outros sites.
 - Gestor, planejador e revisor só leem arquivos. Executores editam e rodam comandos comuns de desenvolvimento; o resto é
-  negado. Isso evita acidentes, mas não é uma sandbox: `npm` ou `python` podem executar qualquer coisa.
+  negado. No Codex, quem limita é a sandbox dele: só escreve na pasta do projeto. Isso evita acidentes, mas não é uma sandbox: `npm` ou `python` podem executar qualquer coisa.
 - Os agentes são instruídos a não fazer commit nem push. As mudanças ficam na pasta para você conferir.
 - Tarefas e terminais ficam em `~/.orchestrator`.
 

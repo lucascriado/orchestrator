@@ -47,23 +47,27 @@ enum Fail {
 pub struct Cache {
     claude: Mutex<(u64, Limits)>,
     opencode: Mutex<(u64, Limits)>,
+    codex: Mutex<(u64, Limits)>,
 }
 
 impl Cache {
-    /// Consulta no máximo uma vez por minuto (10 s quando a pessoa pede), porque a
+    /// Consulta no máximo uma vez por minuto (10 s quando a pessoa pede
+    /// ou ainda não há o que mostrar, como logo depois de conectar), porque a
     /// origem recusa quem pergunta demais.
     pub async fn get(&self, bins: &Bins, p: Provider, force: bool) -> Limits {
         let slot = match p {
             Provider::Claude => &self.claude,
             Provider::Opencode => &self.opencode,
+            Provider::Codex => &self.codex,
         };
         let mut slot = slot.lock().await;
-        if slot.0 > 0 && now().saturating_sub(slot.0) < if force { 10_000 } else { 60_000 } {
+        if slot.0 > 0 && now().saturating_sub(slot.0) < if force || slot.1.windows.is_empty() { 10_000 } else { 60_000 } {
             return slot.1.clone();
         }
         let read = match p {
             Provider::Claude => claude(bins).await,
             Provider::Opencode => opencode_go().await,
+            Provider::Codex => codex(bins).await,
         };
         let limits = match read {
             Ok(l) => Limits { at: now(), ..l },
@@ -198,6 +202,44 @@ fn go_limits(status: &str, body: &str) -> Result<Limits, Fail> {
     Ok(Limits { windows, ..Default::default() })
 }
 
+async fn codex(bins: &Bins) -> Result<Limits, Fail> {
+    crate::accounts::codex_login(bins).await.map_err(|e| {
+        Fail::Gone(if e.contains("chave") {
+            "o Codex está com uma chave de API, que cobra por uso; conecte a conta do ChatGPT em Contas"
+        } else {
+            "conecte o ChatGPT em Contas para ver o uso"
+        })
+    })?;
+    codex_limits(&crate::accounts::codex_ask(bins, "account/rateLimits/read", Value::Null).await.map_err(Fail::Now)?)
+}
+
+fn codex_limits(v: &Value) -> Result<Limits, Fail> {
+    let main = &v["rateLimits"];
+    // Alguns modelos têm um limite próprio, fora do geral.
+    let others = v["rateLimitsByLimitId"].as_object().into_iter().flat_map(|m| m.values()).filter(|l| l["limitId"] != main["limitId"]);
+    let mut windows = vec![];
+    for (l, only) in std::iter::once((main, false)).chain(others.map(|l| (l, true))) {
+        for w in [&l["primary"], &l["secondary"]] {
+            let Some(percent) = w["usedPercent"].as_f64() else { continue };
+            let mut name = match w["windowDurationMins"].as_u64() {
+                Some(10_080) => "semana".to_string(),
+                Some(40_000..=45_000) => "mês".into(),
+                Some(m) if m >= 1440 => format!("{} dias", m / 1440),
+                Some(m) => format!("{} horas", m.div_ceil(60)),
+                None => "limite".into(),
+            };
+            if only {
+                name += &format!(", só {}", l["limitName"].as_str().or(l["limitId"].as_str()).unwrap_or("um modelo"));
+            }
+            windows.push(Window { name, percent: percent.clamp(0.0, 100.0), resets: w["resetsAt"].clone() });
+        }
+    }
+    if windows.is_empty() {
+        return Err(Fail::Now("o Codex não informou nenhum limite".into()));
+    }
+    Ok(Limits { windows, ..Default::default() })
+}
+
 /// Tokens gastos pelo orchestrator em uma hora, por modelo. Fica mesmo depois de
 /// apagar a tarefa.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -254,6 +296,17 @@ mod tests {
         assert!(l.extra && l.windows[0].resets == "2026-12-28T20:00:00Z");
         assert!(matches!(claude_limits(&json!({"subtype": "error"})), Err(Fail::Gone(_))));
         assert!(matches!(claude_limits(&json!({"subtype": "success", "response": {"rate_limits_available": true}})), Err(Fail::Now(_))));
+    }
+
+    #[test]
+    fn codex_answer() {
+        let w = |p: u32, m: u32| json!({"usedPercent": p, "windowDurationMins": m, "resetsAt": 1798480000});
+        let main = json!({"limitId": "codex", "primary": w(20, 300), "secondary": w(61, 10080)});
+        let mini = json!({"limitId": "x", "limitName": "Luna", "primary": w(5, 43200), "secondary": null});
+        let l = codex_limits(&json!({"rateLimits": main, "rateLimitsByLimitId": {"codex": main, "x": mini}})).ok().unwrap();
+        let got: Vec<_> = l.windows.iter().map(|w| (w.name.as_str(), w.percent)).collect();
+        assert_eq!(got, [("5 horas", 20.0), ("semana", 61.0), ("mês, só Luna", 5.0)]);
+        assert!(codex_limits(&json!({"rateLimits": {}})).is_err());
     }
 
     #[test]

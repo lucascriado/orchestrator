@@ -21,7 +21,7 @@ const MODES = {
   gestor: "gestor: ele decide quem participa",
 };
 const ROLES = { manage: "coordena", plan: "planeja", execute: "executa", review: "revisa" };
-const PROVIDERS = { claude: "Claude Code", opencode: "OpenCode" };
+const PROVIDERS = { claude: "Claude Code", opencode: "OpenCode", codex: "Codex (ChatGPT)" };
 const active = (t) => t.status === "queued" || t.status === "running";
 
 let S = { tasks: [], projects: [], agents: [], settings: {} };
@@ -705,15 +705,18 @@ const CLAUDE_MODELS = {
 const START = {
   claude: { model: "claude-opus-5-6", effort: "medium" },
   opencode: { model: "opencode-go/deepseek-v4.1-flash", effort: "" },
+  codex: { model: "gpt-6.3-astra", effort: "medium" },
 };
-const EFFORTS = { claude: ["low", "medium", "high", "xhigh", "max"], opencode: ["minimal", "low", "medium", "high", "max"] };
+const EFFORTS = { claude: ["low", "medium", "high", "xhigh", "max"], opencode: ["minimal", "low", "medium", "high", "max"], codex: ["low", "medium", "high", "xhigh", "max"] };
 let opencodeModels = null; // null = ainda não consultado
+let codexModels = [];
+const effortsOf = (a) => (a.provider === "codex" && codexModels.find((m) => m.id === a.model)?.efforts) || EFFORTS[a.provider];
 
 /** Lista de modelos da CLI do agente; "outro" abre um campo livre. */
 function modelPicker(a, changed) {
   const OTHER = "\0outro";
   const sel = h("select");
-  const free = h("input", { spellcheck: false, "aria-label": "Identificador do modelo", placeholder: a.provider === "claude" ? "claude-…" : "provedor/modelo", hidden: true });
+  const free = h("input", { spellcheck: false, "aria-label": "Identificador do modelo", placeholder: { claude: "claude-…", codex: "gpt-…" }[a.provider] ?? "provedor/modelo", hidden: true });
   const opt = (value, label) => h("option", { value }, label);
   const group = (label, items) => items.length && h("optgroup", { label }, items);
   function fill() {
@@ -721,6 +724,9 @@ function modelPicker(a, changed) {
     if (a.provider === "claude") {
       known = Object.keys(CLAUDE_MODELS);
       groups = Object.entries(CLAUDE_MODELS).map(([v, l]) => opt(v, l));
+    } else if (a.provider === "codex") {
+      known = codexModels.map((m) => m.id);
+      groups = codexModels.map((m) => opt(m.id, m.name));
     } else {
       known = opencodeModels ?? [];
       const go = known.filter((m) => m.startsWith("opencode-go/"));
@@ -753,7 +759,10 @@ function agentsView() {
   let pickers = [];
   const kept = new Map(); // agente → o que ele usava em cada CLI
   api("GET", "/models").then((r) => r.json()).then((ms) => {
-    opencodeModels = ms;
+    opencodeModels = ms.opencode;
+    codexModels = ms.codex;
+    const best = codexModels.find((m) => m.default) ?? codexModels[0];
+    if (best) START.codex.model = best.id;
     pickers.forEach((p) => p.fill());
   }).catch((e) => toast(e.message));
   function swap(a, to) {
@@ -778,7 +787,7 @@ function agentsView() {
       pickers.push(picker);
       const cli = options(PROVIDERS, a.provider);
       cli.addEventListener("input", () => { swap(a, cli.value); render(); });
-      const levels = EFFORTS[a.provider];
+      const levels = effortsOf(a);
       const efforts = { "": "padrão", ...Object.fromEntries((a.effort && !levels.includes(a.effort) ? [a.effort, ...levels] : levels).map((e) => [e, e])) };
       return h("div", { class: "item" },
         h("div", { class: "row" }, h("b", { class: "grow" }, "@" + (a.id || "novo")),
@@ -815,6 +824,7 @@ function accountsView() {
   let session = null;
   const INFO = {
     claude: { install: "npm install -g @anthropic-ai/claude-code", about: "Usa a sua assinatura Claude (Pro ou Max).", actions: { login: "Conectar" } },
+    codex: { install: "npm install -g @openai/codex", about: "Usa a sua conta do ChatGPT. O login abre no navegador; se não abrir, entre com um código.", actions: { login: "Conectar ChatGPT", codigo: "Entrar com código" } },
     opencode: { install: "npm install -g opencode-ai", about: "Usa a sua assinatura OpenCode Go. O terminal pede a chave da assinatura, que fica em opencode.ai/auth.", actions: { login: "Conectar OpenCode Go", outro: "Outro provedor" } },
   };
   function open(provider, action, slot) {
@@ -864,8 +874,8 @@ function accountsView() {
 }
 
 /* ── uso ── */
-let U = null; // { claude, opencode, spent }
-const BRANDS = { claude: "Claude", opencode: "Go" };
+let U = null; // { claude, opencode, codex, spent }
+const BRANDS = { claude: "Claude", opencode: "Go", codex: "ChatGPT" };
 async function loadUsage(force = false) {
   U = await (await api("GET", "/usage" + (force ? "?force=true" : ""))).json();
   usageBar();
@@ -928,7 +938,7 @@ function usageView() {
       h("div", { class: "list" }, Object.keys(BRANDS).map((id) => {
         const l = U[id];
         return h("div", { class: "item" },
-          h("div", { class: "row" }, h("b", { class: "grow" }, id === "opencode" ? "OpenCode Go" : PROVIDERS[id]),
+          h("div", { class: "row" }, h("b", { class: "grow" }, { opencode: "OpenCode Go", codex: "ChatGPT" }[id] ?? PROVIDERS[id]),
             l.windows.length > 0 && h("span", { class: "weak small" }, "lido às " + new Date(l.at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }))),
           l.windows.map((w) => h("div", { class: "limit" }, h("span", {}, w.name), meter(w, w.name),
             h("b", {}, Math.round(w.percent) + "%"), h("span", { class: "weak small" }, renews(w.resets)))),

@@ -5,9 +5,11 @@ use crate::runner::{clean, Bins, PAID_ENV};
 use anyhow::Result;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -23,12 +25,18 @@ pub struct Account {
 
 async fn output(bins: &Bins, p: Provider, args: &[&str]) -> Option<String> {
     let mut c = Command::new(bins.get(p));
-    c.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    c.args(args).stdin(Stdio::null()).kill_on_drop(true);
     for k in PAID_ENV {
         c.env_remove(k);
     }
     let out = tokio::time::timeout(Duration::from_secs(20), c.output()).await.ok()?.ok()?;
-    Some(clean(&String::from_utf8_lossy(&out.stdout)))
+    // O Codex responde o estado do login na saída de erro.
+    let raw = if p == Provider::Codex && out.stdout.is_empty() { &out.stderr } else { &out.stdout };
+    Some(clean(&String::from_utf8_lossy(raw)))
+}
+
+fn ignored(prefix: &str) -> Vec<&'static str> {
+    PAID_ENV.iter().copied().filter(|k| k.starts_with(prefix) && std::env::var_os(k).is_some()).collect()
 }
 
 pub async fn claude(bins: &Bins) -> Account {
@@ -42,7 +50,7 @@ pub async fn claude(bins: &Bins) -> Account {
         version: version.trim().into(),
         connected: v["loggedIn"] == true,
         detail,
-        ignored_env: PAID_ENV.iter().copied().filter(|k| std::env::var_os(k).is_some()).collect(),
+        ignored_env: ignored("ANTHROPIC"),
     }
 }
 
@@ -69,6 +77,92 @@ pub async fn opencode(bins: &Bins) -> Account {
     }
 }
 
+/// Só aceita a conta do ChatGPT: com chave de API, cada uso seria cobrado.
+fn chatgpt_login(status: &str) -> Result<String, String> {
+    if status.contains("API key") || status.contains("Bedrock") {
+        return Err("o Codex está com uma chave de API, que cobra por uso; conecte a conta do ChatGPT em Contas".into());
+    }
+    let line = status.lines().map(str::trim).find(|l| l.starts_with("Logged in"));
+    line.map(str::to_string).ok_or_else(|| "o ChatGPT não está conectado; entre em Contas".into())
+}
+
+pub async fn codex_login(bins: &Bins) -> Result<String, String> {
+    let status = output(bins, Provider::Codex, &["login", "status"]).await;
+    chatgpt_login(&status.ok_or("CLI não encontrada: codex. Veja a aba Contas.")?)
+}
+
+pub async fn codex(bins: &Bins) -> Account {
+    let (version, login) = tokio::join!(output(bins, Provider::Codex, &["--version"]), codex_login(bins));
+    let Some(version) = version else { return Account::default() };
+    let connected = login.is_ok();
+    // Sem login não há detalhe a dar, a não ser a chave de API que recusamos.
+    let detail = login.map(|_| "conta do ChatGPT".to_string()).unwrap_or_else(|e| if e.contains("chave") { e } else { String::new() });
+    Account { installed: true, version: version.trim().into(), connected, detail, ignored_env: [ignored("OPENAI"), ignored("CODEX")].concat() }
+}
+
+/// Pergunta ao `codex app-server`, pelo protocolo dele. Nada vai ao modelo.
+pub async fn codex_ask(bins: &Bins, method: &str, params: Value) -> Result<Value, String> {
+    let mut c = Command::new(bins.get(Provider::Codex));
+    c.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    for k in PAID_ENV {
+        c.env_remove(k);
+    }
+    let mut child = c.spawn().map_err(|_| "o Codex não está instalado")?;
+    let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let info = json!({"name": "orchestrator", "title": "orchestrator", "version": env!("CARGO_PKG_VERSION")});
+    let answer = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut lines = BufReader::new(stdout).lines();
+        // Só pergunta depois que a apresentação foi aceita.
+        for (id, m, p) in [(1, "initialize", json!({"clientInfo": info})), (2, method, params)] {
+            let hello = if id == 2 { "{\"method\":\"initialized\"}\n" } else { "" };
+            let ask = format!("{hello}{}\n", json!({"id": id, "method": m, "params": p}));
+            stdin.write_all(ask.as_bytes()).await.ok()?;
+            loop {
+                let v: Value = serde_json::from_str(&lines.next_line().await.ok()??).unwrap_or_default();
+                if v["id"] == id && v.get("method").is_none() {
+                    if id == 2 || v["error"].is_object() {
+                        return Some(v);
+                    }
+                    break;
+                }
+            }
+        }
+        None
+    })
+    .await;
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    let v = answer.ok().flatten().ok_or("o Codex não respondeu; confira se ele está atualizado")?;
+    match v["error"]["message"].as_str() {
+        Some(e) => Err(clean(e)),
+        None => Ok(v["result"].clone()),
+    }
+}
+
+#[derive(Serialize)]
+pub struct CodexModel {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+    pub efforts: Vec<String>,
+}
+
+pub async fn codex_models(bins: &Bins) -> Vec<CodexModel> {
+    let v = codex_ask(bins, "model/list", json!({})).await.unwrap_or_default();
+    let list = v["data"].as_array().into_iter().flatten().filter(|m| m["hidden"] != true);
+    list.filter_map(|m| {
+        let efforts = m["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| e["reasoningEffort"].as_str());
+        Some(CodexModel {
+            id: m["model"].as_str()?.into(),
+            name: m["displayName"].as_str().or(m["model"].as_str())?.into(),
+            default: m["isDefault"] == true,
+            // Estes dois delegam ou seguem trabalhando sozinhos: quem faz isso é o fluxo.
+            efforts: efforts.filter(|e| !["ultra", "persistent"].contains(e)).map(str::to_string).collect(),
+        })
+    })
+    .collect()
+}
+
 pub async fn opencode_models(bins: &Bins) -> Vec<String> {
     let out = output(bins, Provider::Opencode, &["models"]).await.unwrap_or_default();
     out.lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(' ')).map(str::to_string).collect()
@@ -82,6 +176,9 @@ pub fn action(provider: &str, action: &str) -> Option<(Provider, &'static [&'sta
         ("opencode", "login") => (Provider::Opencode, &["auth", "login", "-p", "opencode-go"]),
         ("opencode", "outro") => (Provider::Opencode, &["auth", "login"]),
         ("opencode", "logout") => (Provider::Opencode, &["auth", "logout"]),
+        ("codex", "login") => (Provider::Codex, &["login"]),
+        ("codex", "codigo") => (Provider::Codex, &["login", "--device-auth"]),
+        ("codex", "logout") => (Provider::Codex, &["logout"]),
         _ => return None,
     })
 }
@@ -154,6 +251,13 @@ pub fn open_pty(bins: &Bins, p: Provider, args: &[&str], cols: u16, rows: u16) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_only_with_chatgpt() {
+        assert!(super::chatgpt_login("WARNING: x\nLogged in using ChatGPT\n").is_ok());
+        assert!(super::chatgpt_login("API key configured - sk-***\n").unwrap_err().contains("cobra por uso"));
+        assert!(super::chatgpt_login("Not logged in\n").is_err());
+    }
+
     #[test]
     fn credentials_ignore_environment_keys() {
         let list = "T  Credentials /x/auth.json\n|\n●  OpenCode Go api\n|\n—  1 credentials\n\nT  Environment\n|\n●  GitHub Copilot GITHUB_TOKEN\n";
