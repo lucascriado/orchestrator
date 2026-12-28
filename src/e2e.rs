@@ -176,3 +176,59 @@ async fn reviewer_alone_reports_without_fixing() {
     assert_eq!((t.status, who(&t)), (Status::Done, vec!["revisor"]), "{}", t.reason);
     assert!(w.file("opencode.1.in").contains("+meu código"));
 }
+
+#[tokio::test]
+async fn manager_distributes_then_flow_goes_on() {
+    let w = World::new("echo linha$N >> a.txt", r"if [ $N = 1 ]; then OUT='@frontend: faça a tela'; else OUT=APROVADO; fi").await;
+    let t = w.go("algo novo", Mode::Gestor).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["gestor", "frontend", "revisor"]), "{}", t.reason);
+    assert!(w.file("claude.1.in").contains("passada por @gestor"));
+}
+
+#[tokio::test]
+async fn manager_settles_a_deadlock_once() {
+    // 1 distribui, 2 e 3 revisam e reprovam, 4 desempata com uma última correção.
+    let w = World::new(
+        "echo linha$N >> a.txt",
+        r"case $N in 1) OUT='@backend: faça';; 4) OUT='@backend: só isto';; *) OUT='CORRIGIR\n@backend: não gostei';; esac",
+    )
+    .await;
+    let t = w.go("algo novo", Mode::Gestor).await;
+    let order = ["gestor", "backend", "revisor", "backend", "revisor", "gestor", "backend"];
+    assert_eq!((t.status, who(&t)), (Status::Done, order.to_vec()), "{}", t.reason);
+    assert!(w.file("opencode.4.in").contains("não gostei"));
+    assert!(w.file("claude.3.in").contains("só isto"));
+}
+
+#[tokio::test]
+async fn manager_can_close_a_disagreement() {
+    let w = World::new(
+        "[ $N = 1 ] && echo x > a.txt; OUT='o revisor errou'",
+        r"case $N in 1) OUT='@backend: faça';; 2) OUT='CORRIGIR\n@backend: errado';; *) OUT='ENCERRAR: executor tem razão';; esac",
+    )
+    .await;
+    let t = w.go("algo novo", Mode::Gestor).await;
+    assert_eq!((t.status, t.reason.as_str()), (Status::Done, "@gestor encerrou: executor tem razão"));
+    assert_eq!(who(&t), ["gestor", "backend", "revisor", "backend", "gestor"]);
+}
+
+#[tokio::test]
+async fn projects_respect_the_chosen_folder() {
+    let w = World::new("echo x > novo.txt", "OUT=APROVADO").await;
+    let sub = w.dir.path().join("repo/sub");
+    std::fs::create_dir(&sub).unwrap();
+    let add = |p: std::path::PathBuf, init| {
+        let e = w.engine.clone();
+        async move { crate::api::register_project(&e, p.to_str().unwrap(), init).await }
+    };
+    let p = add(sub.join(""), false).await.ok().unwrap();
+    assert_eq!(p.path, sub.to_str().unwrap());
+    let t = w.engine.create("crie a api", &p.id, Mode::Padrao).unwrap();
+    assert_eq!(w.wait(&t.id).await.status, Status::Done);
+    assert!(sub.join("novo.txt").exists() && w.engine.store.diff(&t.id).contains("sub/novo.txt"));
+    // Uma pasta que só reúne projetos não vira repositório.
+    assert!(add(w.dir.path().into(), true).await.is_err());
+    let plain = tempfile::tempdir().unwrap();
+    assert!(add(plain.path().into(), false).await.is_err());
+    assert!(add(plain.path().into(), true).await.is_ok());
+}

@@ -1,5 +1,5 @@
 //! Leva uma tarefa do começo ao fim, um agente por vez, sempre com fim garantido.
-use crate::flow::{self, PromptCtx, Verdict};
+use crate::flow::{self, PromptCtx, Ruling, Verdict};
 use crate::model::*;
 use crate::runner::{self, Bins, Failure, Limits};
 use crate::snapshot;
@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Engine {
     pub store: Store,
     pub bins: Bins,
-    /// Uma tarefa por projeto de cada vez: duas editando a mesma pasta se atropelam.
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Uma tarefa por repositório de cada vez: duas editando a mesma pasta se atropelam.
+    locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     running: Mutex<HashMap<String, CancellationToken>>,
 }
 
@@ -142,7 +142,8 @@ impl Engine {
             .store
             .read(|db| db.projects.iter().find(|p| p.id == task.project_id).map(|p| PathBuf::from(&p.path)))
             .context("o projeto desta tarefa foi removido")?;
-        let lock = self.locks.lock().unwrap().entry(task.project_id.clone()).or_default().clone();
+        let root = snapshot::root(&dir).await?;
+        let lock = self.locks.lock().unwrap().entry(root).or_default().clone();
         let _guard = tokio::select! {
             g = lock.lock() => g,
             _ = cancel.cancelled() => return Ok(End(Status::Cancelled, String::new())),
@@ -160,18 +161,18 @@ impl Engine {
 
     async fn steps(&self, id: &str, dir: &std::path::Path, cancel: &CancellationToken) -> Result<End> {
         let first_step = self.store.task(id).context("a tarefa sumiu")?.steps.len();
-        if self.store.task(id).is_some_and(|t| t.flow.base_tree.is_none()) {
-            let review_only = self.store.task(id).is_some_and(|t| t.flow.review_only);
-            let base = if review_only { snapshot::head(dir).await? } else { snapshot::take(dir).await? };
-            self.store.update(id, |t| t.flow.base_tree = Some(base));
-        }
         loop {
             if cancel.is_cancelled() {
                 return Ok(End(Status::Cancelled, String::new()));
             }
             // Relido a cada passo para respeitar ajustes feitos durante a execução.
             let (agents, settings) = self.store.read(|db| (db.agents.clone(), db.settings.clone()));
-            let task = self.store.task(id).context("a tarefa sumiu")?;
+            let mut task = self.store.task(id).context("a tarefa sumiu")?;
+            if task.flow.base_tree.is_none() {
+                let base = if task.flow.review_only { snapshot::head(dir).await? } else { snapshot::take(dir).await? };
+                task.flow.base_tree = Some(base.clone());
+                self.store.update(id, |t| t.flow.base_tree = Some(base));
+            }
             let mut flow = task.flow.clone();
             let done = summaries(&task, first_step);
 
@@ -183,6 +184,10 @@ impl Engine {
                     let seen = flow.reviewed_tree.clone().unwrap_or(base);
                     let Some(reviewer) = flow.reviewer.clone() else { return Ok(End(Status::Done, String::new())) };
                     if tree == seen {
+                        if flow.open_findings && call_manager(&mut flow, &task, None) {
+                            self.store.update(id, |t| t.flow = flow);
+                            continue;
+                        }
                         return Ok(if flow.open_findings {
                             End(Status::Attention, "o revisor pediu correção, mas nenhum arquivo mudou depois disso; veja quem tem razão".into())
                         } else if flow.review_only {
@@ -208,7 +213,9 @@ impl Engine {
             let ctx = PromptCtx { agent, agents: &agents, flow: &flow, resumed: session.is_some(), done: &done };
             let prompt = match &prompt_diff {
                 Some(d) => flow::review_prompt(&ctx, d, flow.open_findings),
-                None if agent.role == Role::Plan => flow::plan_prompt(&ctx),
+                None if agent.role == Role::Manage && flow.arbitrated => flow::arbitrate_prompt(&ctx, &pending.message),
+                None if agent.role == Role::Manage => flow::manage_prompt(&ctx),
+                None if agent.role == Role::Plan => flow::plan_prompt(&ctx, &pending),
                 None => flow::execute_prompt(&ctx, &pending),
             };
 
@@ -273,18 +280,19 @@ impl Engine {
                         Verdict::Fix(_) if flow.review_only => end = Some(End(Status::Done, "o revisor encontrou pontos a corrigir".into())),
                         Verdict::Fix(items) => {
                             flow.open_findings = true;
-                            if flow.fix_rounds >= settings.max_fix_rounds {
+                            if flow.fix_rounds < settings.max_fix_rounds {
+                                flow.fix_rounds += 1;
+                                flow.queue =
+                                    items.into_iter().map(|(to, message)| Pending { agent: to, from: agent.id.clone(), message }).collect();
+                            } else if !call_manager(&mut flow, &task, Some(&text)) {
                                 end = Some(End(
                                     Status::Attention,
                                     format!("ainda há pontos abertos depois de {} correção(ões); responda para continuar", flow.fix_rounds),
                                 ));
-                            } else {
-                                flow.fix_rounds += 1;
-                                flow.queue =
-                                    items.into_iter().map(|(to, message)| Pending { agent: to, from: agent.id.clone(), message }).collect();
                             }
                         }
                         Verdict::Unclear if flow.review_only => {}
+                        Verdict::Unclear if call_manager(&mut flow, &task, Some(&text)) => {}
                         Verdict::Unclear => {
                             end = Some(End(Status::Attention, format!("@{} não disse se aprova; leia a resposta e decida", agent.id)))
                         }
@@ -293,6 +301,18 @@ impl Engine {
                 Ok(()) => {
                     flow.queue.pop_front();
                     match agent.role {
+                        Role::Manage if flow.arbitrated => match flow::ruling(&text, &agents) {
+                            Ruling::Close(why) => end = Some(End(Status::Done, format!("@{} encerrou: {why}", agent.id))),
+                            Ruling::Ask(q) => end = Some(End(Status::Attention, format!("@{} pergunta: {q}", agent.id))),
+                            Ruling::Fix(items) => {
+                                // A palavra final é dele: corrige e termina, sem nova revisão.
+                                flow.reviewer = None;
+                                flow.open_findings = false;
+                                flow.queue =
+                                    items.into_iter().map(|(to, message)| Pending { agent: to, from: agent.id.clone(), message }).collect();
+                            }
+                        },
+                        Role::Manage => flow::after_manage(&mut flow, &agent.id, &text, &agents),
                         Role::Plan => flow::after_plan(&mut flow, &agent.id, &text, &agents),
                         _ => flow::after_execute(&mut flow, &agent.id, &text, &agents),
                     }
@@ -314,6 +334,21 @@ impl Engine {
             }
         }
     }
+}
+
+/// Num impasse, passa a decisão ao gestor da rodada, se houver um e ele ainda
+/// não tiver desempatado. `review` é a revisão que acabou de sair; sem ela, vale a última.
+fn call_manager(flow: &mut Flow, task: &Task, review: Option<&str>) -> bool {
+    let Some(manager) = flow.manager.clone().filter(|_| !flow.arbitrated && !flow.review_only) else { return false };
+    let last = |r: Role| task.steps.iter().rev().find(|s| s.role == r).map_or("", |s| s.output.trim());
+    let message = format!(
+        "Última revisão:\n{}\n\nÚltima resposta do executor:\n{}",
+        flow::clip(review.unwrap_or(last(Role::Review)).trim(), 4000),
+        flow::clip(last(Role::Execute), 4000),
+    );
+    flow.arbitrated = true;
+    flow.queue = [Pending { agent: manager, from: "fluxo".into(), message }].into();
+    true
 }
 
 /// O que os executores já entregaram nesta rodada, para quem vem depois.
