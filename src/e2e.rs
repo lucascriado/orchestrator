@@ -1,0 +1,178 @@
+//! O fluxo inteiro contra CLIs falsas que falam o mesmo JSON das verdadeiras.
+use crate::engine::Engine;
+use crate::model::*;
+use crate::runner::Bins;
+use crate::{snapshot, store::Store};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// `claude` roda `on_claude` (shell) e responde com $OUT; idem `opencode`.
+/// $N é o número da chamada e o prompt recebido fica em `<cli>.<n>.in`.
+struct World {
+    dir: tempfile::TempDir,
+    engine: Arc<Engine>,
+    project: String,
+}
+
+fn script(dir: &Path, name: &str, body: &str, reply: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join(name);
+    let d = dir.display();
+    let text = format!(
+        "#!/bin/sh\nN=$(($(cat {d}/{name}.n 2>/dev/null || echo 0)+1)); echo $N > {d}/{name}.n\n\
+         cat > {d}/{name}.$N.in; echo \"$*\" > {d}/{name}.$N.args\nOUT=ok\n{body}\n{reply}\n"
+    );
+    std::fs::write(&p, text).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+impl World {
+    async fn new(claude: &str, opencode: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        snapshot::init(&repo).await.unwrap();
+        let bins = Bins {
+            claude: script(dir.path(), "claude", claude,
+                r#"printf '{"type":"result","subtype":"success","is_error":false,"session_id":"c1","result":"%s"}\n' "$OUT""#),
+            opencode: script(dir.path(), "opencode", opencode,
+                r#"printf '{"type":"text","sessionID":"o1","part":{"text":"%s"}}\n{"type":"step_finish","part":{"reason":"stop"}}\n' "$OUT""#),
+        };
+        let engine = Engine::new(Store::open(dir.path().join("data")).unwrap(), bins);
+        let project = crate::api::register_project(&engine, repo.to_str().unwrap(), false).await.ok().unwrap().id;
+        Self { dir, engine, project }
+    }
+    async fn wait(&self, id: &str) -> Task {
+        let t0 = Instant::now();
+        loop {
+            let t = self.engine.store.task(id).unwrap();
+            if !t.status.active() {
+                return t;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "não terminou: {t:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    async fn go(&self, text: &str, mode: Mode) -> Task {
+        let t = self.engine.create(text, &self.project, mode).unwrap();
+        self.wait(&t.id).await
+    }
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(name)).unwrap()
+    }
+}
+
+fn who(t: &Task) -> Vec<&str> {
+    t.steps.iter().map(|s| s.agent.as_str()).collect()
+}
+
+#[tokio::test]
+async fn approved_first_time_takes_two_calls() {
+    let w = World::new("echo linha$N >> a.txt; OUT='fiz'", "OUT=APROVADO").await;
+    let t = w.go("crie a api", Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["backend", "revisor"]), "{}", t.reason);
+    assert!(w.file("opencode.1.in").contains("+linha1"));
+    assert!(w.engine.store.diff(&t.id).contains("+linha1"));
+}
+
+#[tokio::test]
+async fn no_change_means_no_review() {
+    let w = World::new("OUT='já estava certo'", "OUT=APROVADO").await;
+    let t = w.go("explique a api", Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["backend"]));
+}
+
+#[tokio::test]
+async fn fix_resumes_session_and_second_review_sees_only_the_fix() {
+    let w = World::new(
+        "echo linha$N >> a.txt",
+        r"if [ $N = 1 ]; then OUT='CORRIGIR\n@backend: a.txt:1, faltou o caso X'; else OUT=APROVADO; fi",
+    )
+    .await;
+    let t = w.go("crie a api", Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["backend", "revisor", "backend", "revisor"]), "{}", t.reason);
+    assert!(w.file("claude.2.args").contains("--resume c1"));
+    assert!(w.file("claude.2.in").contains("faltou o caso X"));
+    let second = w.file("opencode.2.in");
+    assert!(second.contains("+linha2") && !second.contains("+linha1"));
+}
+
+#[tokio::test]
+async fn stubborn_reviewer_cannot_loop() {
+    let w = World::new("echo linha$N >> a.txt", r"OUT='CORRIGIR\n@backend: ainda não gostei'").await;
+    let t = w.go("crie a api", Mode::Padrao).await;
+    assert_eq!((t.status, t.steps.len()), (Status::Attention, 4), "{}", t.reason);
+    // A pessoa responde sem menção: volta para o último executor.
+    w.engine.message(&t.id, "ignore o revisor e termine").unwrap();
+    let t = w.wait(&t.id).await;
+    assert_eq!(t.steps[4].agent, "backend");
+}
+
+#[tokio::test]
+async fn disagreement_without_changes_stops() {
+    let w = World::new("[ $N = 1 ] && echo x > a.txt; OUT='o revisor errou'", r"OUT='CORRIGIR\n@backend: errado'").await;
+    let t = w.go("crie a api", Mode::Padrao).await;
+    assert_eq!((t.status, t.steps.len()), (Status::Attention, 3), "{}", t.reason);
+}
+
+#[tokio::test]
+async fn plan_delegates_in_order_and_executors_hand_over() {
+    let w = World::new(
+        r"echo linha$N >> a.txt; [ $N = 1 ] && OUT='rota pronta\n@frontend: use GET /x'",
+        r"if [ $N = 1 ]; then OUT='plano\n@backend: crie GET /x'; else OUT=APROVADO; fi",
+    )
+    .await;
+    let t = w.go("nova página de x", Mode::Completo).await;
+    assert_eq!(who(&t), ["planejador", "backend", "frontend", "revisor"], "{}", t.reason);
+    assert!(w.file("claude.2.in").contains("use GET /x"));
+}
+
+#[tokio::test]
+async fn failure_keeps_the_step_for_retry() {
+    let w = World::new("if [ $N = 1 ]; then echo 'limite atingido' >&2; exit 1; fi; echo x > a.txt", "OUT=APROVADO").await;
+    let t = w.go("crie a api", Mode::Padrao).await;
+    assert_eq!((t.status, t.reason.as_str()), (Status::Failed, "@backend: limite atingido"));
+    w.engine.retry(&t.id).unwrap();
+    let t = w.wait(&t.id).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["backend", "backend", "revisor"]), "{}", t.reason);
+}
+
+#[tokio::test]
+async fn cancel_kills_the_whole_process_tree() {
+    let w = World::new("(sleep 2; touch ../vivo) & sleep 60", "").await;
+    let t = w.engine.create("crie a api", &w.project, Mode::Rapido).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.engine.cancel(&t.id);
+    assert_eq!(w.wait(&t.id).await.status, Status::Cancelled);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(!w.dir.path().join("vivo").exists());
+}
+
+#[tokio::test]
+async fn silent_agent_is_stopped() {
+    let w = World::new("sleep 60", "").await;
+    w.engine.store.write(|db| db.settings.idle_timeout_secs = 1);
+    let t = w.go("crie a api", Mode::Rapido).await;
+    assert_eq!(t.status, Status::Failed);
+    assert!(t.reason.contains("sem responder"), "{}", t.reason);
+}
+
+#[tokio::test]
+async fn background_process_holding_stdout_does_not_hang() {
+    let w = World::new("echo x > a.txt; sleep 60 &", "OUT=APROVADO").await;
+    let t0 = Instant::now();
+    let t = w.go("crie a api", Mode::Rapido).await;
+    assert_eq!(t.status, Status::Done, "{}", t.reason);
+    assert!(t0.elapsed() < Duration::from_secs(8));
+}
+
+#[tokio::test]
+async fn reviewer_alone_reports_without_fixing() {
+    let w = World::new("", r"OUT='CORRIGIR\n@backend: bug'").await;
+    std::fs::write(w.dir.path().join("repo/meu.txt"), "meu código\n").unwrap();
+    let t = w.go("@revisor olha isso", Mode::Padrao).await;
+    assert_eq!((t.status, who(&t)), (Status::Done, vec!["revisor"]), "{}", t.reason);
+    assert!(w.file("opencode.1.in").contains("+meu código"));
+}

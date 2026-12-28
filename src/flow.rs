@@ -1,0 +1,440 @@
+//! Regras do fluxo: roteamento por menção, leitura do que o agente respondeu e
+//! os prompts. É tudo determinístico; nenhum modelo decide quem roda.
+use crate::model::*;
+use std::collections::VecDeque;
+
+pub const YOU: &str = "você";
+
+fn is_handle_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || c == '_'
+}
+
+pub fn valid_handle(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.chars().all(is_handle_char)
+}
+
+/// Agentes mencionados em qualquer lugar do texto, em ordem, sem repetição.
+/// `lucas@backend.com` não é menção: o `@` precisa começar uma palavra.
+pub fn mentions<'a>(text: &str, agents: &'a [Agent]) -> Vec<&'a Agent> {
+    let mut found: Vec<&Agent> = vec![];
+    let mut prev = ' ';
+    for (i, c) in text.char_indices() {
+        if c == '@' && !is_handle_char(prev) {
+            let rest = &text[i + 1..];
+            let end = rest.find(|c| !is_handle_char(c)).unwrap_or(rest.len());
+            if let Some(a) = agents.iter().find(|a| a.id.eq_ignore_ascii_case(&rest[..end])) {
+                if !found.iter().any(|f| f.id == a.id) {
+                    found.push(a);
+                }
+            }
+        }
+        prev = c;
+    }
+    found
+}
+
+/// Delegações na resposta de um agente: só valem linhas que *começam* com
+/// `@agente`. A mensagem vai até a próxima delegação. Citar um agente no meio
+/// de uma frase não dispara nada.
+pub fn delegations(text: &str, agents: &[Agent]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut in_code = false;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        if fence {
+            in_code = !in_code;
+        }
+        let head = line.trim_start_matches(|c: char| c.is_whitespace() || "*-_>".contains(c));
+        let target = (!in_code && head.starts_with('@')).then(|| {
+            let rest = &head[1..];
+            let end = rest.find(|c| !is_handle_char(c)).unwrap_or(rest.len());
+            let agent = agents.iter().find(|a| a.id.eq_ignore_ascii_case(&rest[..end]))?;
+            let msg = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || "*_:,-–—".contains(c));
+            Some((agent.id.clone(), msg.to_string()))
+        });
+        match target.flatten() {
+            Some((id, msg)) => match out.iter_mut().find(|(i, _)| *i == id) {
+                // Mesmo agente citado duas vezes vira uma única chamada. Ele vai para o
+                // fim da lista para que as linhas seguintes continuem sendo dele.
+                Some(pos) => {
+                    let mut merged = std::mem::take(&mut pos.1);
+                    merged.push('\n');
+                    merged.push_str(&msg);
+                    out.retain(|(i, _)| *i != id);
+                    out.push((id, merged));
+                }
+                None => out.push((id, msg)),
+            },
+            None => {
+                if let Some(last) = out.last_mut() {
+                    last.1.push('\n');
+                    last.1.push_str(line);
+                }
+            }
+        }
+    }
+    for (_, m) in &mut out {
+        *m = m.trim().to_string();
+    }
+    out
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Approved,
+    Fix(Vec<(String, String)>),
+    /// O revisor não respondeu no formato combinado.
+    Unclear,
+}
+
+pub fn verdict(text: &str, agents: &[Agent], last_executor: Option<&str>) -> Verdict {
+    let mut word = None;
+    for line in text.lines() {
+        let l = line.trim_matches(|c: char| !c.is_alphanumeric()).to_uppercase();
+        if l.starts_with("APROVADO") {
+            word = Some(true);
+            break;
+        }
+        if l.starts_with("CORRIGIR") {
+            word = Some(false);
+            break;
+        }
+    }
+    let targets: Vec<_> = delegations(text, agents)
+        .into_iter()
+        .filter(|(id, _)| agents.iter().any(|a| a.id == *id && a.role == Role::Execute))
+        .collect();
+    match word {
+        Some(true) => Verdict::Approved,
+        _ if !targets.is_empty() => Verdict::Fix(targets),
+        Some(false) => match last_executor {
+            Some(id) => Verdict::Fix(vec![(id.to_string(), text.trim().to_string())]),
+            None => Verdict::Unclear,
+        },
+        None => Verdict::Unclear,
+    }
+}
+
+/// Executor para uma tarefa sem menção: o que tiver mais palavras-chave no
+/// texto; empate ou nenhuma fica com o primeiro da lista.
+pub fn pick_executor<'a>(text: &str, agents: &'a [Agent]) -> Option<&'a Agent> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    let score = |a: &Agent| {
+        a.keywords
+            .iter()
+            .filter(|k| {
+                let k = k.to_lowercase();
+                words.iter().any(|w| *w == k || w.strip_suffix('s') == Some(&k))
+            })
+            .count()
+    };
+    let mut best: Option<(&Agent, usize)> = None;
+    for a in agents.iter().filter(|a| a.role == Role::Execute) {
+        let s = score(a);
+        if best.is_none_or(|(_, b)| s > b) {
+            best = Some((a, s));
+        }
+    }
+    best.map(|(a, _)| a)
+}
+
+/// Monta a rodada a partir do que a pessoa escreveu.
+/// `resume` é o último executor da tarefa, usado numa continuação sem menção.
+pub fn start(text: &str, mode: Mode, agents: &[Agent], resume: Option<&str>) -> Result<Flow, String> {
+    let named = mentions(text, agents);
+    let by = |r: Role| named.iter().filter(move |a| a.role == r).map(|a| a.id.clone());
+    let first = |r: Role| agents.iter().find(|a| a.role == r).map(|a| a.id.clone());
+
+    let mut executors: Vec<String> = by(Role::Execute).collect();
+    let planner = by(Role::Plan).next();
+    let reviewer = by(Role::Review).next();
+    let mut flow = Flow { request: text.to_string(), ..Default::default() };
+
+    if executors.is_empty() && planner.is_none() && reviewer.is_some() {
+        flow.reviewer = reviewer;
+        flow.review_only = true;
+        return Ok(flow);
+    }
+    if executors.is_empty() {
+        let id = resume
+            .filter(|r| agents.iter().any(|a| a.id == *r && a.role == Role::Execute))
+            .map(str::to_string)
+            .or_else(|| pick_executor(text, agents).map(|a| a.id.clone()))
+            .ok_or("nenhum agente executor configurado")?;
+        executors.push(id);
+    }
+    // Numa continuação não se replaneja, a menos que a pessoa peça.
+    let planner = planner.or_else(|| (mode == Mode::Completo && resume.is_none()).then(|| first(Role::Plan)).flatten());
+    let ids = planner.into_iter().chain(executors);
+    flow.queue = ids
+        .map(|agent| Pending { agent, from: YOU.into(), message: String::new() })
+        .collect();
+    flow.reviewer = reviewer.or_else(|| (mode != Mode::Rapido).then(|| first(Role::Review)).flatten());
+    Ok(flow)
+}
+
+/// O plano saiu: se ele delega, quem ele citou substitui a fila.
+pub fn after_plan(flow: &mut Flow, planner: &str, text: &str, agents: &[Agent]) {
+    let targets: VecDeque<Pending> = delegations(text, agents)
+        .into_iter()
+        .filter(|(id, _)| agents.iter().any(|a| a.id == *id && a.role == Role::Execute))
+        .map(|(agent, message)| Pending { agent, from: planner.into(), message })
+        .collect();
+    if !targets.is_empty() {
+        flow.queue = targets;
+    } else {
+        // Sem delegação, o plano inteiro acompanha a fila que já existia.
+        flow.plan = Some(text.trim().to_string());
+    }
+}
+
+/// Um executor terminou: enfileira quem ele chamou, uma vez por par.
+pub fn after_execute(flow: &mut Flow, from: &str, text: &str, agents: &[Agent]) {
+    let mut new = vec![];
+    for (to, message) in delegations(text, agents) {
+        let Some(target) = agents.iter().find(|a| a.id == to) else { continue };
+        if to == from {
+            continue;
+        }
+        match target.role {
+            Role::Review => {
+                flow.reviewer.get_or_insert(to);
+            }
+            Role::Plan => {}
+            Role::Execute => {
+                if let Some(p) = flow.queue.iter_mut().find(|p| p.agent == to) {
+                    p.message = format!("{}\n\nDe @{from}: {message}", p.message).trim().to_string();
+                    continue;
+                }
+                let edge = (from.to_string(), to.clone());
+                if flow.edges.contains(&edge) {
+                    continue;
+                }
+                flow.edges.push(edge);
+                new.push(Pending { agent: to, from: from.into(), message });
+            }
+        }
+    }
+    for p in new.into_iter().rev() {
+        flow.queue.push_front(p);
+    }
+}
+
+pub fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[… cortado]", &s[..end])
+}
+
+fn handles(agents: &[Agent], role: Role, except: &str) -> String {
+    let v: Vec<_> = agents
+        .iter()
+        .filter(|a| a.role == role && a.id != except)
+        .map(|a| format!("@{} ({})", a.id, if a.instructions.is_empty() { "executor" } else { a.instructions.trim() }))
+        .collect();
+    v.join("; ")
+}
+
+pub struct PromptCtx<'a> {
+    pub agent: &'a Agent,
+    pub agents: &'a [Agent],
+    pub flow: &'a Flow,
+    /// A sessão da CLI já existe: o agente já conhece a tarefa e o projeto.
+    pub resumed: bool,
+    /// Resumo do que outros executores já fizeram nesta rodada.
+    pub done: &'a str,
+}
+
+fn head(c: &PromptCtx) -> String {
+    let extra = c.agent.instructions.trim();
+    format!("Você é @{}.{}{}\n", c.agent.id, if extra.is_empty() { "" } else { " " }, extra)
+}
+
+pub fn plan_prompt(c: &PromptCtx) -> String {
+    format!(
+        "{}Planeje a tarefa abaixo. Não edite nada. Leia só os arquivos necessários para decidir.\n\n\
+         <tarefa>\n{}\n</tarefa>\n\n\
+         Responda curto: no máximo 15 linhas, sem código. Termine delegando, uma linha por executor, \
+         na ordem em que devem trabalhar:\n@agente: o que fazer, com os caminhos dos arquivos\n\n\
+         Chame um único executor sempre que ele der conta. Executores: {}",
+        head(c),
+        c.flow.request,
+        handles(c.agents, Role::Execute, "")
+    )
+}
+
+pub fn execute_prompt(c: &PromptCtx, p: &Pending) -> String {
+    let mut s = String::new();
+    if !c.resumed {
+        s += &head(c);
+    }
+    let from_reviewer = c.agents.iter().any(|a| a.id == p.from && a.role == Role::Review);
+    if from_reviewer {
+        s += &format!(
+            "@{} revisou e pediu correção. Corrija só os pontos abaixo. Se um ponto estiver errado, \
+             não mude o código por causa dele: explique em uma linha.\n\n{}\n",
+            p.from, p.message
+        );
+        if !c.resumed {
+            s += &format!("\nTarefa original:\n<tarefa>\n{}\n</tarefa>\n", c.flow.request);
+        }
+    } else {
+        s += &format!("<tarefa>\n{}\n</tarefa>\n", c.flow.request);
+        if let Some(plan) = &c.flow.plan {
+            s += &format!("\n<plano>\n{}\n</plano>\n", clip(plan, 6000));
+        }
+        if !p.message.is_empty() {
+            s += &format!("\nSua parte, passada por @{}:\n{}\n", p.from, p.message);
+        } else if c.flow.queue.iter().any(|q| q.agent != c.agent.id) || !c.done.is_empty() {
+            s += "\nFaça só a parte que cabe a você; os outros agentes citados cuidam do resto.\n";
+        }
+        if !c.done.is_empty() {
+            s += &format!("\nJá feito nesta rodada:\n{}\n", c.done);
+        }
+    }
+    if !c.resumed {
+        s += "\nRegras:\n\
+              - Vá direto ao ponto: a menor mudança que resolve, sem refatorar o que não foi pedido.\n\
+              - Valide uma vez com o comando mais rápido que cobre a mudança. Não repita validação que já passou.\n\
+              - Não faça commit nem push. Ninguém pode responder perguntas agora: decida e diga o que decidiu.\n\
+              - Termine com um resumo de até 5 linhas.\n";
+        if c.agent.permission == Permission::Dev {
+            s += "- Edite pelas ferramentas de edição, não pelo shell. Rode um comando simples por vez: \
+                  scripts compostos e comandos fora do comum são negados.\n";
+        }
+        let others = handles(c.agents, Role::Execute, &c.agent.id);
+        if !others.is_empty() {
+            s += &format!(
+                "- Só se faltar algo que não é da sua área, termine com uma linha `@agente: o que fazer`. \
+                 Disponíveis: {others}. A revisão é chamada automaticamente.\n"
+            );
+        }
+    }
+    s
+}
+
+pub fn review_prompt(c: &PromptCtx, diff: &str, second_pass: bool) -> String {
+    let executors = c
+        .agents
+        .iter()
+        .filter(|a| a.role == Role::Execute)
+        .map(|a| format!("@{}", a.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scope = if second_pass {
+        "Os pontos da sua revisão anterior foram trabalhados. Abaixo está só o que mudou desde então. \
+         Confira apenas se aqueles pontos foram resolvidos e se a correção não quebrou nada. \
+         Não levante pontos novos sobre código que você já tinha visto."
+    } else {
+        "Revise o diff abaixo. Ele já contém todas as mudanças: abra outro arquivo só se precisar confirmar uma suspeita concreta."
+    };
+    format!(
+        "{}{scope}\n\n<tarefa>\n{}\n</tarefa>\n\n<feito>\n{}\n</feito>\n\n<diff>\n{}\n</diff>\n\n\
+         Só bloqueie por: bug real, falha de segurança, perda de dados ou requisito da tarefa não atendido. \
+         Estilo, nomes, preferências e melhorias opcionais não bloqueiam.\n\n\
+         Formato da resposta, obrigatório:\n\
+         - Primeira linha: APROVADO ou CORRIGIR.\n\
+         - Se APROVADO, no máximo mais uma linha.\n\
+         - Se CORRIGIR, uma linha por problema: `@agente: arquivo:linha, o problema e o que fazer`. Agentes: {executors}.",
+        head(c),
+        c.flow.request,
+        if c.done.is_empty() { "(sem resumo)" } else { c.done },
+        clip(diff, 80_000),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(v: &VecDeque<Pending>) -> Vec<&str> {
+        v.iter().map(|p| p.agent.as_str()).collect()
+    }
+
+    #[test]
+    fn mention_needs_word_boundary() {
+        let a = default_agents();
+        assert!(mentions("mande para lucas@backend.com", &a).is_empty());
+        let m = mentions("(@Frontend) e depois @backend, @frontend @ninguem", &a);
+        assert_eq!(m.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["frontend", "backend"]);
+    }
+
+    #[test]
+    fn delegation_only_at_line_start_and_outside_code() {
+        let a = default_agents();
+        let text = "Fiz o que o @frontend pediu.\n```\n@frontend: exemplo\n```\n**@backend**: crie a rota\ncom paginação\n- @frontend: use a rota\n@backend: e o teste";
+        assert_eq!(
+            delegations(text, &a),
+            [
+                ("frontend".into(), "use a rota".into()),
+                ("backend".into(), "crie a rota\ncom paginação\ne o teste".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verdicts() {
+        let a = default_agents();
+        assert_eq!(verdict("**APROVADO**\n@backend bom trabalho", &a, None), Verdict::Approved);
+        assert_eq!(
+            verdict("CORRIGIR\n@backend: a.rs:3, divide por zero", &a, None),
+            Verdict::Fix(vec![("backend".into(), "a.rs:3, divide por zero".into())])
+        );
+        assert!(matches!(verdict("CORRIGIR\nfalta validar", &a, Some("frontend")), Verdict::Fix(v) if v[0].0 == "frontend"));
+        assert_eq!(verdict("acho que está ok", &a, Some("backend")), Verdict::Unclear);
+    }
+
+    #[test]
+    fn routing() {
+        let a = default_agents();
+        let f = start("mude a cor do botão", Mode::Padrao, &a, None).unwrap();
+        assert_eq!(ids(&f.queue), ["frontend"]);
+        assert_eq!(f.reviewer.as_deref(), Some("revisor"));
+
+        let f = start("arrume o bug", Mode::Rapido, &a, None).unwrap();
+        assert_eq!((ids(&f.queue), f.reviewer), (vec!["backend"], None));
+
+        let f = start("@frontend e @backend, @revisor confere", Mode::Rapido, &a, None).unwrap();
+        assert_eq!(ids(&f.queue), ["frontend", "backend"]);
+        assert!(f.reviewer.is_some() && !f.review_only);
+
+        let f = start("@revisor olha meu código", Mode::Rapido, &a, None).unwrap();
+        assert!(f.review_only && f.queue.is_empty());
+
+        let f = start("nova api", Mode::Completo, &a, None).unwrap();
+        assert_eq!(ids(&f.queue), ["planejador", "backend"]);
+
+        let f = start("agora mude a api", Mode::Completo, &a, Some("frontend")).unwrap();
+        assert_eq!(ids(&f.queue), ["frontend"]);
+    }
+
+    #[test]
+    fn executors_cannot_ping_pong() {
+        let a = default_agents();
+        let mut f = Flow::default();
+        after_execute(&mut f, "backend", "@frontend: use a rota\n@backend: eu mesmo", &a);
+        assert_eq!(ids(&f.queue), ["frontend"]);
+        f.queue.clear();
+        after_execute(&mut f, "backend", "@frontend: de novo", &a);
+        assert!(f.queue.is_empty());
+    }
+
+    #[test]
+    fn plan_replaces_queue_only_when_it_delegates() {
+        let a = default_agents();
+        let mut f = start("@planejador nova tela", Mode::Padrao, &a, None).unwrap();
+        f.queue.pop_front();
+        let mut g = f.clone();
+        after_plan(&mut f, "planejador", "Plano\n@backend: rota\n@frontend: tela", &a);
+        assert_eq!(ids(&f.queue), ["backend", "frontend"]);
+        after_plan(&mut g, "planejador", "Plano sem delegar", &a);
+        assert_eq!(ids(&g.queue), ["frontend"]);
+        assert!(g.plan.is_some());
+    }
+}

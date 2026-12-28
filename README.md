@@ -1,1 +1,86 @@
 # orchestrator
+
+Orquestra agentes de código no seu computador, via localhost. Você cria uma tarefa e ela já começa:
+um agente executa, outro revisa, e eles se chamam por `@menção`. Tudo roda pelas CLIs do
+[Claude Code](https://code.claude.com/docs) e do [OpenCode](https://opencode.ai/docs/), com as suas assinaturas.
+
+## Usar
+
+Precisa de Rust, git e das duas CLIs:
+
+```sh
+npm install -g @anthropic-ai/claude-code opencode-ai
+cargo install --path .
+cd ~/projetos/meu-app && orchestrator
+```
+
+Abre em http://localhost:4700. Entre em **Contas**, conecte as duas e crie a primeira tarefa.
+`orchestrator --help` mostra as opções.
+
+## Agentes padrão
+
+| Agente        | Papel   | CLI         | Modelo                            |
+| ------------- | ------- | ----------- | --------------------------------- |
+| `@planejador` | planeja | OpenCode    | `opencode-go/deepseek-v4.1-flash` |
+| `@backend`    | executa | Claude Code | `claude-opus-5-6`                 |
+| `@frontend`   | executa | Claude Code | `claude-opus-5-6`                 |
+| `@revisor`    | revisa  | OpenCode    | `opencode-go/deepseek-v4.1-flash` |
+
+Dá para mudar tudo em **Agentes**. No Go, os modelos DeepSeek só funcionam depois de liberar a região
+**Global** em *Settings › Privacy* no console do OpenCode. Sem assinatura Go, use
+`opencode/deepseek-v4.1-flash-free`.
+
+## Como uma tarefa anda
+
+| Fluxo    | Passos                       |
+| -------- | ---------------------------- |
+| rápido   | executa                      |
+| padrão   | executa → revisa             |
+| completo | planeja → executa → revisa   |
+
+- `@backend crie a rota e @frontend a tela`: os dois trabalham, nessa ordem.
+- `@revisor olha o que eu fiz`: só revisa o que ainda não foi commitado e não corrige nada.
+- `@planejador …`: planeja e segue para a execução.
+- Sem `@`, o executor é escolhido pelas palavras-chave de cada agente.
+- Um agente chama outro terminando a resposta com uma linha que começa com `@agente:`.
+- Com a tarefa parada, responda no campo de baixo para continuar na mesma sessão.
+
+## Por que não fica em looping
+
+Nenhum modelo decide quem roda: isso é código (`src/flow.rs`, `src/engine.rs`).
+
+- O revisor recebe o diff pronto e só pode barrar por bug, segurança, perda de dados ou requisito não atendido.
+- Há uma rodada de correção. A segunda revisão vê só o que mudou desde a primeira.
+- Nada mudou, nada é revisado. Se o executor discorda e não muda nada, a tarefa para e chama você.
+- Um executor chama outro no máximo uma vez por rodada, e há um teto de execuções.
+- Correções e respostas retomam a sessão da CLI, sem reler o projeto.
+- Quem passa do tempo ou fica mudo é encerrado, junto com os processos que abriu. Falha não repete sozinha.
+
+Os limites ficam em **Ajustes**.
+
+## Custo
+
+`ANTHROPIC_API_KEY` e `ANTHROPIC_AUTH_TOKEN` são retiradas do ambiente dos agentes, para o Claude Code usar a
+assinatura. A tela de agentes avisa quando um modelo do OpenCode pode ser cobrado por uso. No console do OpenCode,
+deixe **Use balance** desligado para o Go não gastar saldo ao passar do limite.
+
+## Segurança
+
+- O servidor só escuta em `127.0.0.1` e recusa requisições vindas de outros sites.
+- Planejador e revisor só leem arquivos. Executores editam e rodam comandos comuns de desenvolvimento; o resto é
+  negado. Isso evita acidentes, mas não é uma sandbox: `npm` ou `python` podem executar qualquer coisa.
+- Os agentes são instruídos a não fazer commit nem push. As mudanças ficam na pasta para você conferir.
+- Tarefas e terminais ficam em `~/.orchestrator`.
+
+Tarefas do mesmo projeto rodam uma de cada vez; de projetos diferentes, em paralelo. O que você editar na pasta
+durante uma tarefa entra no diff dela.
+
+## Desenvolver
+
+```sh
+cargo test                     # inclui o fluxo inteiro contra CLIs falsas
+cargo run -- --data /tmp/orch  # em debug, a pasta web/ é lida do disco
+```
+
+`ORCHESTRATOR_CLAUDE` e `ORCHESTRATOR_OPENCODE` apontam para outros executáveis. A interface não tem etapa de build;
+xterm.js (MIT) e a fonte OpenMono (OFL) estão em `web/`.

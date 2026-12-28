@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>orchestrator</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <a class="logo" href="#/">orchestrator</a>
+  <nav id="nav"></nav>
+  <span id="offline" role="status" hidden>sem conexão com o servidor, tentando de novo…</span>
+</header>
+<div class="shell">
+  <aside id="tasks" aria-label="Tarefas"></aside>
+  <main id="main"></main>
+</div>
+<div id="toast" role="alert" hidden></div>
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
