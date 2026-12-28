@@ -329,7 +329,7 @@ pub fn images_note(provider: Provider, images: &[(String, std::path::PathBuf)]) 
     let list: Vec<_> = images.iter().map(|(t, p)| format!("- <@{t}>: {}", p.display())).collect();
     let how = match provider {
         Provider::Claude => "Abra com a ferramenta Read antes de começar",
-        Provider::Opencode => "Já vão anexadas nesta mensagem, nesta ordem",
+        Provider::Opencode | Provider::Codex => "Já vão anexadas nesta mensagem, nesta ordem",
     };
     format!(
         "\n\nImagens citadas no texto. {how}:\n{}\n\

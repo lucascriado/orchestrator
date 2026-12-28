@@ -15,7 +15,7 @@ mod e2e;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-const HELP: &str = "orchestrator: agentes locais com Claude Code e OpenCode
+const HELP: &str = "orchestrator: agentes locais com Claude Code, OpenCode e Codex (ChatGPT)
 
 uso: orchestrator [opções]
 

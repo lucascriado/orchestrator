@@ -52,6 +52,7 @@ impl Engine {
             updated: now(),
             steps: vec![],
             sessions: Default::default(),
+            totals: Default::default(),
             flow,
             attachments,
         };
@@ -280,6 +281,12 @@ impl Engine {
             .await;
 
             let ended = now();
+            let mut tokens = out.tokens.clone();
+            if agent.provider == Provider::Codex {
+                if let Some((_, before)) = task.totals.get(&agent.id).filter(|(s, _)| Some(s) == out.session.as_ref()) {
+                    tokens = tokens.since(before);
+                }
+            }
             let (status, text) = match &out.result {
                 Ok(()) => (Status::Done, out.text.clone()),
                 Err(Failure::Cancelled) => (Status::Cancelled, String::new()),
@@ -346,14 +353,17 @@ impl Engine {
                     }
                 }
             }
-            self.store.write(|db| crate::usage::record(&mut db.spent, ended, agent.provider, &agent.model, &out.tokens));
+            self.store.write(|db| crate::usage::record(&mut db.spent, ended, agent.provider, &agent.model, &tokens));
             self.store.update(id, |t| {
                 let s = &mut t.steps[n];
                 s.status = status;
                 s.ended = Some(ended);
-                s.tokens = out.tokens;
+                s.tokens = tokens;
                 s.output = text;
                 if let Some(s) = out.session {
+                    if agent.provider == Provider::Codex && out.tokens != Tokens::default() {
+                        t.totals.insert(agent.id.clone(), (s.clone(), out.tokens));
+                    }
                     t.sessions.insert(agent.id.clone(), s);
                 }
                 t.flow = flow;

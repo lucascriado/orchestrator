@@ -30,6 +30,7 @@ const RESET: &str = "\x1b[0m";
 pub struct Bins {
     pub claude: PathBuf,
     pub opencode: PathBuf,
+    pub codex: PathBuf,
 }
 
 impl Bins {
@@ -37,18 +38,23 @@ impl Bins {
         let find = |var: &str, name: &str| {
             std::env::var_os(var).map(PathBuf::from).or_else(|| which::which(name).ok()).unwrap_or_else(|| name.into())
         };
-        Self { claude: find("ORCHESTRATOR_CLAUDE", "claude"), opencode: find("ORCHESTRATOR_OPENCODE", "opencode") }
+        Self {
+            claude: find("ORCHESTRATOR_CLAUDE", "claude"),
+            opencode: find("ORCHESTRATOR_OPENCODE", "opencode"),
+            codex: find("ORCHESTRATOR_CODEX", "codex"),
+        }
     }
     pub fn get(&self, p: Provider) -> &Path {
         match p {
             Provider::Claude => &self.claude,
             Provider::Opencode => &self.opencode,
+            Provider::Codex => &self.codex,
         }
     }
 }
 
 /// Tira do ambiente o que faria a CLI cobrar por uso em vez da assinatura.
-pub const PAID_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+pub const PAID_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"];
 
 fn opencode_permission(agent: &Agent) -> Value {
     if agent.role == Role::Execute && agent.permission == Permission::Total {
@@ -119,6 +125,35 @@ fn command(bins: &Bins, agent: &Agent, session: Option<&str>, dir: &Path, images
             c.env("OPENCODE_PERMISSION", opencode_permission(agent).to_string());
             c.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
         }
+        Provider::Codex => {
+            let sandbox = match (agent.role, agent.permission) {
+                (Role::Execute, Permission::Total) => "danger-full-access",
+                (Role::Execute, Permission::Dev) => "workspace-write",
+                _ => "read-only",
+            };
+            c.args(["exec", "-s", sandbox]);
+            if session.is_some() {
+                c.arg("resume");
+            }
+            // `-i` aceita vários valores: precisa vir antes de outra opção.
+            for i in images {
+                c.arg("-i").arg(i);
+            }
+            // Sem a configuração da pessoa: um provedor próprio ali poderia cobrar por
+            // uso, e MCPs atrasam a partida. O login continua valendo.
+            c.args(["--json", "--ignore-user-config", "--skip-git-repo-check", "-m", &agent.model]);
+            if !agent.effort.is_empty() {
+                c.args(["--effort", &agent.effort]);
+            }
+            // Não há ninguém para aprovar: o que a sandbox barra, falha.
+            c.args(["-c", "approval_policy=never", "-c", "sandbox_workspace_write.network_access=true"]);
+            // No Windows, sem isto o Codex cai para somente leitura.
+            c.args(["-c", "windows.sandbox=unelevated"]);
+            match session {
+                Some(s) => c.args([s, "-"]),
+                None => c.args(["--no-subagents", "-"]),
+            };
+        }
     }
     for k in PAID_ENV {
         c.env_remove(k);
@@ -161,6 +196,17 @@ fn preview(s: &str, lines: usize) -> String {
     out
 }
 
+/// O Codex mostra o comando já embrulhado no shell: `/bin/bash -lc '…'`.
+fn unwrap_shell(cmd: &str) -> &str {
+    let inner = [" -lc ", " -c ", " -Command "].iter().find_map(|k| {
+        let (shell, rest) = cmd.split_once(k)?;
+        let shell = shell.to_lowercase();
+        ["sh", "sh.exe", "\"", "pwsh", "-noprofile"].iter().any(|e| shell.ends_with(e)).then_some(rest)
+    });
+    let Some(s) = inner else { return cmd };
+    ['\'', '"'].iter().find_map(|q| s.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(s)
+}
+
 fn tool_line(name: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     if let Some(cmd) = s("command") {
@@ -199,6 +245,7 @@ impl Parser {
         match provider {
             Provider::Claude => self.claude(&v),
             Provider::Opencode => self.opencode(&v),
+            Provider::Codex => self.codex(&v),
         }
     }
 
@@ -263,6 +310,50 @@ impl Parser {
                     self.error = Some(if msg.is_empty() { v["subtype"].to_string() } else { msg });
                 }
                 if self.mid_line { self.block(String::new()) } else { String::new() }
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn codex(&mut self, v: &Value) -> String {
+        let item = &v["item"];
+        let s = |k: &str| item[k].as_str().unwrap_or("");
+        match (v["type"].as_str().unwrap_or(""), s("type")) {
+            ("thread.started", _) => {
+                self.session = v["thread_id"].as_str().map(str::to_string);
+                String::new()
+            }
+            ("item.started", "command_execution") => {
+                self.block(tool_line("", &json!({"command": unwrap_shell(s("command"))})))
+            }
+            ("item.completed", "command_execution") => self.block(preview(s("aggregated_output"), 8)),
+            ("item.completed", "agent_message") => {
+                // A última mensagem é a resposta; as anteriores contam o andamento.
+                self.text = s("text").trim().to_string();
+                self.block(format!("{}\n", clean(&self.text)))
+            }
+            ("item.completed", "file_change") => {
+                let failed = if s("status") == "failed" { " (falhou)" } else { "" };
+                let files = item["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str());
+                let out: String = files.map(|f| tool_line("Edit", &json!({"path": format!("{f}{failed}")}))).collect();
+                self.block(out)
+            }
+            ("item.completed", "web_search") => self.block(tool_line("WebSearch", item)),
+            ("item.completed", "reasoning") => self.block(format!("{DIM}· pensando{RESET}\n")),
+            ("item.completed", "error") => self.block(format!("{DIM}{}{RESET}\n", clean(s("message")))),
+            // Aviso de reconexão; se for de vez, vem um turn.failed.
+            ("error", _) => self.block(format!("{DIM}{}{RESET}\n", clean(v["message"].as_str().unwrap_or("erro")))),
+            ("turn.completed", _) => {
+                let u = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
+                let cache = u("cached_input_tokens");
+                self.tokens = Tokens { input: u("input_tokens").saturating_sub(cache), output: u("output_tokens"), cache };
+                self.finished = true;
+                String::new()
+            }
+            ("turn.failed", _) => {
+                self.finished = true;
+                self.error = Some(v["error"]["message"].as_str().unwrap_or("o Codex falhou").to_string());
+                String::new()
             }
             _ => String::new(),
         }
@@ -375,6 +466,12 @@ pub async fn run(
 ) -> Outcome {
     let mut p = Parser::default();
     let fail = |e: String| Outcome { text: String::new(), session: None, tokens: Tokens::default(), result: Err(Failure::Error(e)) };
+    if agent.provider == Provider::Codex {
+        if let Err(e) = crate::accounts::codex_login(bins).await {
+            emit(&format!("{RED}✗ {e}{RESET}\n"));
+            return fail(e);
+        }
+    }
     let mut child = match command(bins, agent, session, dir, images).spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -522,5 +619,32 @@ mod tests {
         assert!(perm.get("edit").is_none() && perm.get("bash").is_none());
         // A ordem das chaves importa para o OpenCode.
         assert!(perm.to_string().starts_with(r#"{"*":"deny""#));
+    }
+
+    #[test]
+    fn codex_stream() {
+        let mut p = Parser::default();
+        let mut out = String::new();
+        for l in [
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"/bin/bash -lc 'ls -a'","aggregated_output":""}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","command":"/bin/bash -lc 'ls -a'","aggregated_output":"a.txt\n"}}"#,
+            r#"{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"b.rs","kind":"add"}]}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"olhando"}}"#,
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"pronto"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":50}}"#,
+        ] {
+            out += &p.line(Provider::Codex, l);
+        }
+        let out = clean(&out);
+        assert!(out.contains("$ ls -a\n  a.txt") && out.contains("→ Edit b.rs"), "{out}");
+        assert_eq!((p.text.as_str(), p.session.as_deref(), p.finished), ("pronto", Some("t1"), true));
+        assert_eq!((p.tokens, p.error), (Tokens { input: 300, output: 50, cache: 200 }, None));
+        assert_eq!(unwrap_shell(r#""C:\\pwsh.exe" -NoProfile -Command 'npm test'"#), "npm test");
+        assert_eq!(unwrap_shell("python -c 'x'"), "python -c 'x'");
+        let mut p = Parser::default();
+        p.line(Provider::Codex, r#"{"type":"turn.failed","error":{"message":"limite"}}"#);
+        assert_eq!(p.error.as_deref(), Some("limite"));
     }
 }

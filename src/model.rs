@@ -17,6 +17,8 @@ pub enum Role {
 pub enum Provider {
     Claude,
     Opencode,
+    /// Codex CLI, com a conta do ChatGPT.
+    Codex,
 }
 
 /// O que um agente executor pode fazer sem perguntar. Gestor, planejador e revisor
@@ -38,7 +40,7 @@ pub struct Agent {
     pub role: Role,
     pub provider: Provider,
     pub model: String,
-    /// `--effort` no Claude Code, `--variant` no OpenCode. Vazio = padrão da CLI.
+    /// `--effort` no Claude Code e no Codex, `--variant` no OpenCode. Vazio = padrão da CLI.
     #[serde(default)]
     pub effort: String,
     #[serde(default)]
@@ -111,6 +113,17 @@ pub struct Tokens {
     pub input: u64,
     pub output: u64,
     pub cache: u64,
+}
+
+impl Tokens {
+    /// O que foi gasto desde `before`.
+    pub fn since(&self, before: &Tokens) -> Tokens {
+        Tokens {
+            input: self.input.saturating_sub(before.input),
+            output: self.output.saturating_sub(before.output),
+            cache: self.cache.saturating_sub(before.cache),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,6 +201,10 @@ pub struct Task {
     /// Sessão da CLI por agente, para retomar sem reler o projeto.
     #[serde(default)]
     pub sessions: BTreeMap<String, String>,
+    /// O Codex informa os tokens somados desde o começo da sessão. Guarda, por agente,
+    /// a sessão e o último total, para cada execução contar só o que gastou.
+    #[serde(default)]
+    pub totals: BTreeMap<String, (String, Tokens)>,
     pub flow: Flow,
     #[serde(default)]
     pub attachments: Vec<Attachment>,

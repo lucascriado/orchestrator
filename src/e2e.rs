@@ -39,7 +39,14 @@ impl World {
                 r#"printf '{"type":"result","subtype":"success","is_error":false,"session_id":"c1","result":"%s"}\n' "$OUT""#),
             opencode: script(dir.path(), "opencode", opencode,
                 r#"printf '{"type":"text","sessionID":"o1","part":{"text":"%s"}}\n{"type":"step_finish","part":{"reason":"stop"}}\n' "$OUT""#),
+            // O login não conta como chamada: sai antes do contador.
+            codex: script(dir.path(), "codex", "OUT=ok",
+                r#"T=$((N*100)); printf '{"type":"thread.started","thread_id":"x1"}\n{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":0,"output_tokens":%s}}\n' "$OUT" $T $N"#),
         };
+        let codex = std::fs::read_to_string(&bins.codex).unwrap();
+        let login = "#!/bin/sh\n[ \"$1\" = login ] && { cat \"$0.login\" >&2; exit 0; }\n";
+        std::fs::write(&bins.codex, codex.replacen("#!/bin/sh\n", login, 1)).unwrap();
+        std::fs::write(dir.path().join("codex.login"), "Logged in using ChatGPT\n").unwrap();
         let engine = Engine::new(Store::open(dir.path().join("data")).unwrap(), bins);
         let project = crate::api::register_project(&engine, repo.to_str().unwrap(), false).await.ok().unwrap().id;
         Self { dir, engine, project }
@@ -282,4 +289,27 @@ async fn spent_survives_deleting_the_task() {
     w.engine.store.delete_task(&t.id);
     let runs = w.engine.store.read(|db| db.spent.iter().map(|s| (s.provider, s.runs)).collect::<Vec<_>>());
     assert_eq!(runs, [(Provider::Claude, 1), (Provider::Opencode, 1)]);
+}
+
+#[tokio::test]
+async fn codex_resumes_counts_only_new_tokens_and_refuses_api_key() {
+    let w = World::new("OUT=ok", "OUT=APROVADO").await;
+    w.engine.store.write(|db| {
+        let a = db.agents.iter_mut().find(|a| a.id == "backend").unwrap();
+        (a.provider, a.model) = (Provider::Codex, "gpt-6.3-astra".into());
+    });
+    let t = w.go("crie a api", Mode::Rapido).await;
+    assert_eq!(t.status, Status::Done, "{}", t.reason);
+    assert!(w.file("codex.1.args").starts_with("exec -s workspace-write --json --ignore-user-config"));
+    w.engine.message(&t.id, "@backend continue", &[]).unwrap();
+    let t = w.wait(&t.id).await;
+    let args = w.file("codex.2.args");
+    assert!(args.starts_with("exec -s workspace-write resume --json") && args.trim_end().ends_with("x1 -"), "{args}");
+    // A CLI disse 100 e depois 200, somados: cada execução gastou 100.
+    assert_eq!(t.steps.iter().map(|s| (s.tokens.input, s.tokens.output)).collect::<Vec<_>>(), [(100, 1), (100, 1)]);
+
+    std::fs::write(w.dir.path().join("codex.login"), "API key configured - sk-***\n").unwrap();
+    let t = w.go("mais uma api", Mode::Rapido).await;
+    assert_eq!(t.status, Status::Failed);
+    assert!(t.steps[0].output.contains("cobra por uso") && !w.dir.path().join("codex.3.args").exists(), "{t:?}");
 }
